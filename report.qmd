@@ -207,7 +207,7 @@ Here is what I found, and what I would want a reader to take from the report.
 - **A fancier model did not win.** A random forest and gradient boosting scored `r sprintf("%.3f", contender_of("Random forest", "cv_auc"))` and `r sprintf("%.3f", contender_of("Gradient boosting", "cv_auc"))` in cross-validation, below the simple model, and their test intervals overlap with it completely. Sorting households by days since their last trip catches `r contender_of("Recency rule", "lapses_caught")` of the `r total_lapses` lapses in the riskiest tenth, the same as the logistic models.
 - **Value at risk is about the same per customer, except in one place.** Four of the five segments have about `r dollar0(round(other_risk))` of expected loss per customer. Fading at risk has `r dollar2(risk_of("Fading, at risk"))`. That is why a plan driven by value at risk looks like an equal split with one group tripled.
 - **The model sorts households into risk groups, and it is weak inside a group.** The overall AUC is `r sprintf("%.2f", segments$overall_oof_auc)`. Inside any one segment it falls to between `r sprintf("%.2f", min(segment_auc$auc))` and `r sprintf("%.2f", max(segment_auc$auc))`.
-- **The test cell is not optional.** The data has no record of anyone responding to marketing, so every dollar figure rests on an assumption. A random control group in every segment is the only way to find out what the spending does.
+- **I would not skip the test cell.** The data has no record of anyone responding to marketing, so every dollar figure rests on an assumption. A random control group in every segment is the only way to find out what the spending does.
 
 # Marketing strategy and the $1,000,000 budget {#sec-budget}
 
@@ -215,11 +215,11 @@ The money is easy to say and hard to defend: $1,000,000, of which I hold back $1
 
 ## Should the money be divided equally?
 
-No. An equal split assumes that every segment is worth the same, is equally likely to leave, responds to marketing the same way, and costs the same to reach. None of that is true here. Occasional shoppers lapse about `r pct0(1 - budget$predicted_return_rate[1])` of the time and spend `r dollar0(budget$median_annual_spend[1])` a year. Heavy loyal households spend `r dollar0(budget$median_annual_spend[5])` a year and lapse about `r pct1(1 - budget$predicted_return_rate[5])` of the time.
+No. An equal split assumes that every segment is worth the same, is equally likely to leave, responds to marketing the same way, and costs the same to reach. I don't think any of that holds up here, and the numbers show it. Occasional shoppers lapse about `r pct0(1 - budget$predicted_return_rate[1])` of the time and spend `r dollar0(budget$median_annual_spend[1])` a year. Heavy loyal households spend `r dollar0(budget$median_annual_spend[5])` a year and lapse about `r pct1(1 - budget$predicted_return_rate[5])` of the time.
 
 I also did not want to give the money to whoever is most likely to return. Those households would come back without any help, so the money would buy nothing. A high chance of returning is not the same as a high return on marketing.
 
-So I let the money follow what we stand to lose. A household's **value at risk** is its chance of lapsing times what it is worth in margin over a year. Add that up inside each segment and the segment with more at stake gets more.
+So I let the money follow what is at stake. A household's **value at risk** is its chance of lapsing times what it is worth in margin over a year. Add that up inside each segment and the segment with more at stake gets more.
 
 ## The assumptions behind every dollar
 
@@ -343,11 +343,11 @@ stopifnot(all(budget$allocation[budget$segment != "Test and measurement"] >=
 cat("Budget total:", sum(budget$allocation), "\n")
 ```
 
-## The six things the spec asks me to explain
+## The six things the assignment asks me to explain
 
 **1. Why each segment got its allocation.** Each one got its share of the value at risk. Heavy loyal gets `r dollar0(allocation_of("Heavy loyal"))`, the most in total, because it is `r pct0(segment_money$customers[segment_money$segment == "Heavy loyal"] / sum(segment_money$customers))` of the customers and each of them carries about the same risk as everyone else. Fading at risk gets `r dollar0(allocation_of("Fading, at risk"))`, which is `r pct0(segment_money$share_of_spendable[segment_money$segment == "Fading, at risk"])` of the money for only `r pct0(segment_money$customers[segment_money$segment == "Fading, at risk"] / sum(segment_money$customers))` of the customers. Occasional shoppers get `r dollar0(allocation_of("Occasional shoppers"))`, fading still steady `r dollar0(allocation_of("Fading, still steady"))`, and growing mid value `r dollar0(allocation_of("Growing mid value"))`.
 
-**2. Why it is not equal.** Splitting the $900,000 equally by segment would give each `r dollar0(spendable_budget / 5)`, which is `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Heavy loyal"])` per heavy loyal customer and `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Fading, at risk"])` per fading at-risk customer. That is arbitrary. Splitting equally per customer would give everyone `r dollar2(equal_per_customer)`. My plan is `r dollar2(min(segment_money$allocation_per_customer))` to `r dollar2(sort(segment_money$allocation_per_customer)[4])` in four segments and `r dollar2(per_customer_of("Fading, at risk"))` for fading at risk. So the plan is close to equal per customer, with about triple for the one group that is both worth keeping and slipping.
+**2. Why it is not equal.** Splitting the $900,000 equally by segment would give each `r dollar0(spendable_budget / 5)`, which is `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Heavy loyal"])` per heavy loyal customer and `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Fading, at risk"])` per fading at-risk customer. That seems pretty arbitrary to me. Splitting equally per customer would give everyone `r dollar2(equal_per_customer)`. My plan is `r dollar2(min(segment_money$allocation_per_customer))` to `r dollar2(sort(segment_money$allocation_per_customer)[4])` in four segments and `r dollar2(per_customer_of("Fading, at risk"))` for fading at risk. So the plan is close to equal per customer, with about triple for the one group that is both worth keeping and slipping.
 
 **3. Why the highest predicted-return group did not get the most per customer.** Heavy loyal households are the most likely to return (`r pct1(budget$predicted_return_rate[budget$segment == "Heavy loyal"])`). In total dollars they get the most, but that is only because they are the biggest group. Per customer they get `r dollar2(per_customer_of("Heavy loyal"))`, the lowest of any segment. The chart below compares my plan with a plan that follows predicted return. The naive plan puts `r dollar0(round(split_dollars("Naive", "Sure returners"), -3))` (`r pct0(split_dollars("Naive", "Sure returners") / spendable_budget)`) on households under `r pct0(budget_results$sure_returner_cutoff)` likely to lapse. Mine puts `r dollar0(round(split_dollars("My", "Sure returners"), -3))` (`r pct0(split_dollars("My", "Sure returners") / spendable_budget)`) there. That is better, but not as much better as I would like, and I will say why below.
 
@@ -547,7 +547,7 @@ ggplot(recency_bands, aes(x = axis_label, y = return_rate)) +
 
 The thing that stands out most to me is recency. Households whose last trip was within a week came back `r pct0(recency_bands$return_rate[1])` of the time. Once a month has passed with no trip the rate drops to `r pct0(recency_bands$return_rate[4])`, and for the `r recency_bands$households[6]` households who had been gone more than 90 days it was only `r pct0(recency_bands$return_rate[6])`. That is a big reason recency ends up being such a strong predictor later on. It also worries me a little, because recency is almost the same thing as the outcome, and I come back to that in [section 7](#sec-logistic).
 
-I do not use demographics for any modeling. Only `r sum(!is.na(customers$household_size))` households have them, and those households came back `r pct1(data_facts$demographics_comparison$return_rate[data_facts$demographics_comparison$has_demographics])` of the time, which is `r data_facts$demographics_comparison$lapsed[data_facts$demographics_comparison$has_demographics]` households who did not return. A model on just those would have nothing to predict. They also spend about `r round(data_facts$demographics_comparison$median_spend[data_facts$demographics_comparison$has_demographics] / data_facts$demographics_comparison$median_spend[!data_facts$demographics_comparison$has_demographics], 1)` times as much (comparing the median household in each group), so I think of them as the loyal third who were willing to fill out a survey and not as a random slice of customers. That is also why `family_size` from the spec's feature list is not one of my features. I use demographics to describe segments only, and any table that uses them says how many households it is based on.
+I do not use demographics for any modeling. Only `r sum(!is.na(customers$household_size))` households have them, and those households came back `r pct1(data_facts$demographics_comparison$return_rate[data_facts$demographics_comparison$has_demographics])` of the time, which is `r data_facts$demographics_comparison$lapsed[data_facts$demographics_comparison$has_demographics]` households who did not return. A model on just those would have nothing to predict. They also spend about `r round(data_facts$demographics_comparison$median_spend[data_facts$demographics_comparison$has_demographics] / data_facts$demographics_comparison$median_spend[!data_facts$demographics_comparison$has_demographics], 1)` times as much (comparing the median household in each group), so I think of them as the loyal third who were willing to fill out a survey and not as a random slice of customers. That is also why `family_size` from the assignment's feature list is not one of my features. I use demographics to describe segments only, and any table that uses them says how many households it is based on.
 
 ## Fuel, miscellaneous items, and product rollups
 
@@ -618,7 +618,7 @@ For product rollups, I did not use manufacturers directly. There are `r n0(data_
 
 ## The 12 features
 
-These are the 12 features that go into PCA and k-means. They cover the spec's behavior features (recency, frequency, monetary, basket size, product diversity, and category count) plus shopping style. I added the style features because the spec features mostly measure one thing, how much someone shops, and I wanted the later components to have something else to say. Spend trend is there because you can't call a customer lapsed or fading without some measure of their spending going down.
+These are the 12 features that go into PCA and k-means. They cover the assignment's behavior features (recency, frequency, monetary, basket size, product diversity, and category count) plus shopping style. I added the style features because those features mostly measure one thing, how much someone shops, and I wanted the later components to have something else to say. Spend trend is there because you can't call a customer lapsed or fading without some measure of their spending going down.
 
 ```{r}
 #| label: tbl-features
@@ -861,7 +861,7 @@ lapsed_pc1 <- mean(customers$PC1[customers$outcome == "lapsed"])
 returned_pc1 <- mean(customers$PC1[customers$outcome == "returned"])
 ```
 
-**PC1 is engagement.** This answers the first question in the spec. Trips, total spend, distinct products, and categories bought all load between `r sprintf("%.2f", loading_of("frequency", "PC1"))` and `r sprintf("%.2f", max(loadings_wide$PC1))` on it, and days since the last trip loads at `r sprintf("%.2f", loading_of("recency", "PC1"))`. So a household scores high on PC1 when it shops often, spends a lot, buys a wide range of things, and was in recently. As a check, PC1 correlates `r sprintf("%.2f", pc1_spend_correlation)` with the log of total spend. The shares of store brand, discounts, and fresh food barely touch it, which is a nice sign that PC1 really is about how much and not what kind.
+**PC1 is engagement.** This answers the first question in the assignment. Trips, total spend, distinct products, and categories bought all load between `r sprintf("%.2f", loading_of("frequency", "PC1"))` and `r sprintf("%.2f", max(loadings_wide$PC1))` on it, and days since the last trip loads at `r sprintf("%.2f", loading_of("recency", "PC1"))`. So a household scores high on PC1 when it shops often, spends a lot, buys a wide range of things, and was in recently. As a check, PC1 correlates `r sprintf("%.2f", pc1_spend_correlation)` with the log of total spend. The shares of store brand, discounts, and fresh food barely touch it, which is a nice sign that PC1 really is about how much and not what kind.
 
 **PC2 is store brand and discounts, against home and health.** Store-brand share and discount share both load at about `r sprintf("%.2f", loading_of("private_share", "PC2"))`, and home and health share loads at `r sprintf("%.2f", loading_of("home_health_share", "PC2"))`. A high score looks like a shopper who buys the cheaper version of food and uses discounts, while a low score leans toward drugstore and household items.
 
@@ -1031,7 +1031,7 @@ ggplot(k_results, aes(x = k, y = value)) +
   theme_journey()
 ```
 
-The elbow method looks for the k where adding another cluster stops helping much. Here the within-cluster sum of squares just falls smoothly from `r n0(round(k_row(2)$total_within_ss))` at k = 2 down to `r n0(round(k_row(7)$total_within_ss))` at k = 7, so it never gives me a place to stop. Silhouette width measures how much closer a household is to its own cluster than to the next nearest one, and it is highest at k = 2 (`r sprintf("%.3f", k_row(2)$avg_silhouette)`) and then drops. I do not trust that peak, for the reason above, and in [the Curiosity section](#sec-curiosity) I test how much a silhouette score means at all.
+The elbow method looks for the k where adding another cluster stops helping much. Here the within-cluster sum of squares just falls smoothly from `r n0(round(k_row(2)$total_within_ss))` at k = 2 down to `r n0(round(k_row(7)$total_within_ss))` at k = 7, so it never gives me a place to stop. Silhouette width measures how much closer a household is to its own cluster than to the next nearest one, and it is highest at k = 2 (`r sprintf("%.3f", k_row(2)$avg_silhouette)`) and then drops. I don't really trust that peak, for the reason above, and in [the Curiosity section](#sec-curiosity) I test how much a silhouette score means at all.
 
 ```{r}
 #| label: tbl-scoring
@@ -1357,12 +1357,12 @@ ggplot(return_data, aes(x = segment, y = return_rate, fill = segment)) +
 
 ## The segment table
 
-This is the table the spec asks for, split in two so it stays readable. The first part is the numbers, and the second is the evidence behind each name, what I think each group needs, and what I propose to do.
+This is the table the assignment asks for, split in two so it stays readable. The first part is the numbers, and the second is the evidence behind each name, what I think each group needs, and what I propose to do.
 
 ```{r}
 #| label: tbl-segments-numbers
 
-# The numbers for each segment, in the order the spec lists them.
+# The numbers for each segment, in the order the assignment lists them.
 numbers_table <- segment_profile |>
   left_join(segments$component_phrases, by = "segment") |>
   mutate(segment = factor(segment, levels = segment_order)) |>
@@ -1419,13 +1419,13 @@ One honest note on demographics. Only some households have them, so if I describ
 
 ## Clusters against segments
 
-This is the third question in the spec, how my segments differ from the k-means clusters. The clusters are groups of households that shop alike. Cluster 2 is a good example of why that is not enough. Its `r n0(overlay$households[overlay$cluster == 2])` households all have mid-sized spending that is falling, but `r n0(overlay$n_steady[overlay$cluster == 2])` of them are still showing up regularly and `r n0(overlay$n_at_risk[overlay$cluster == 2])` are drifting off. The households look the same to k-means and not at all the same to the logistic model. So four clusters became `r length(segment_order)` segments, and the names and actions are mine, not the algorithm's.
+This is the third question in the assignment, how my segments differ from the k-means clusters. The clusters are groups of households that shop alike. Cluster 2 is a good example of why that is not enough. Its `r n0(overlay$households[overlay$cluster == 2])` households all have mid-sized spending that is falling, but `r n0(overlay$n_steady[overlay$cluster == 2])` of them are still showing up regularly and `r n0(overlay$n_at_risk[overlay$cluster == 2])` are drifting off. The households look the same to k-means and not at all the same to the logistic model. So four clusters became `r length(segment_order)` segments, and the names and actions are mine, not the algorithm's.
 
-The most valuable segment is heavy loyal. It is `r pct0(segment_profile$share_of_households[segment_profile$segment == "Heavy loyal"])` of households and accounts for `r pct0(spend_by_segment$share_of_spend[spend_by_segment$segment == "Heavy loyal"])` of the spending. Which segment has the most growth opportunity depends on what I mean. The growing mid-value households (trend `r sprintf("%+.2f", profile_of("Growing mid value", "median_spend_trend"))`, `r pct0(profile_of("Growing mid value", "return_rate"))` return rate) are already on the way up and have room to grow. The fading at-risk households are where the most is slipping away, and that is where my budget puts the most money per customer. That is the fourth question in the spec, and I think the honest answer is that heavy loyal is the most valuable, growing mid value is the best bet for growth, and fading at risk is the one worth fighting for.
+The most valuable segment is heavy loyal. It is `r pct0(segment_profile$share_of_households[segment_profile$segment == "Heavy loyal"])` of households and accounts for `r pct0(spend_by_segment$share_of_spend[spend_by_segment$segment == "Heavy loyal"])` of the spending. Which segment has the most growth opportunity depends on what I mean. The growing mid-value households (trend `r sprintf("%+.2f", profile_of("Growing mid value", "median_spend_trend"))`, `r pct0(profile_of("Growing mid value", "return_rate"))` return rate) are already on the way up and have room to grow. The fading at-risk households are where the most is slipping away, and that is where my budget puts the most money per customer. That is the fourth question in the assignment, and I think the honest answer is that heavy loyal is the most valuable, growing mid value is the best bet for growth, and fading at risk is the one worth fighting for.
 
 ## The segment that is not there
 
-The spec's example table has a "lapsed high-potential" group, meaning historically valuable customers who have gone quiet. I expected to find one, and I basically did not.
+The assignment's example table has a "lapsed high-potential" group, meaning historically valuable customers who have gone quiet. I expected to find one, and I basically did not.
 
 ```{r}
 #| label: tbl-high-value-risk
@@ -1450,7 +1450,7 @@ There is a caveat though, and I would rather say it than leave it out. Only `r s
 
 # Logistic regression {#sec-logistic}
 
-The question the spec asks is this one: given what I know about a household at the end of September, how likely is it to make at least one purchase between October and December? The outcome is `retained`, which is 1 if the household came back and 0 if it did not. The model predicts returning, as the spec asks, but the business cares about the households who do not return. So in every table below I treat **lapsed** as the positive class, because "of the households who really left, how many did I catch" is the question a marketing team would ask.
+The question the assignment asks is this one: given what I know about a household at the end of September, how likely is it to make at least one purchase between October and December? The outcome is `retained`, which is 1 if the household came back and 0 if it did not. The model predicts returning, as the assignment asks, but the business cares about the households who do not return. So in every table below I treat **lapsed** as the positive class, because "of the households who really left, how many did I catch" is the question a marketing team would ask.
 
 | Metric | What it means here |
 |---|---|
@@ -1462,7 +1462,7 @@ If "returned" were the positive class, sensitivity and specificity would swap na
 
 ## How I check the model
 
-There are only `r total_lapses` lapses in the whole study, so I was careful about where my numbers come from. I split the households once into a training set (`r n0(logistic_results$train_households)` households, `r logistic_results$train_lapses` lapses) and a test set (`r n0(logistic_results$test_households)` households, `r logistic_results$test_lapses` lapses). Models are compared with 10-fold cross-validation repeated 5 times inside the training set, so each model gets 50 AUC values. The test set is used once, at the end, and every test number comes with a 95% interval from 2,000 bootstrap resamples. Test intervals are wide when only `r logistic_results$test_lapses` households lapsed, so I do not read much into small gaps.
+There are only `r total_lapses` lapses in the whole study, so I was careful about where my numbers come from. I split the households once into a training set (`r n0(logistic_results$train_households)` households, `r logistic_results$train_lapses` lapses) and a test set (`r n0(logistic_results$test_households)` households, `r logistic_results$test_lapses` lapses). Models are compared with 10-fold cross-validation repeated 5 times inside the training set, so each model gets 50 AUC values. The test set is used once, at the end, and every test number comes with a 95% interval from 2,000 bootstrap resamples. Test intervals are wide when only `r logistic_results$test_lapses` households lapsed, so I don't read much into small gaps.
 
 The budget needs a risk score for every household, and a model that scores the households it was trained on looks better than it is. So I also made out-of-fold predictions. I split all `r n0(nrow(customers))` households into 10 folds, and each household was scored by a model trained on the other nine. Those out-of-fold scores are the only ones the segments and the budget use. The features were standardized on all households before any split, which uses their spread and never looks at the outcome, so it does not leak the answer.
 
@@ -1537,9 +1537,9 @@ ggplot(roc_data, aes(false_positive_rate, sensitivity, group = model)) +
 
 Yes, and it is the reason the bigger model struggles. In M2, the variance inflation factors for monetary, frequency, average basket, distinct products, and categories are `r sprintf("%.0f", vif_of("M2", "monetary"))`, `r sprintf("%.0f", vif_of("M2", "frequency"))`, `r sprintf("%.0f", vif_of("M2", "avg_basket"))`, `r sprintf("%.0f", vif_of("M2", "product_diversity"))`, and `r sprintf("%.0f", vif_of("M2", "category_count"))`. Anything above 10 is a warning, and these are far above it. The cause is simple. Average basket is spend divided by trips, so once I log everything, spend, trips, and basket are almost an exact straight line of each other.
 
-The symptom to look for is a coefficient with the wrong sign. In M2 the coefficient on frequency is `r sprintf("%.2f", logistic_results$m2_frequency_coefficient)`, which says that more trips make a household less likely to return. That cannot be the real effect. It is the model dividing credit among features that say the same thing. In M1 the largest VIF is `r sprintf("%.1f", max_vif("M1"))`, and the PCA scores in M3 have a largest VIF of `r sprintf("%.2f", max_vif("M3"))`, because principal components are built to be uncorrelated. That is the cleanest demonstration I have of what PCA is for.
+The symptom to look for is a coefficient with the wrong sign. In M2 the coefficient on frequency is `r sprintf("%.2f", logistic_results$m2_frequency_coefficient)`, which says that more trips make a household less likely to return. That can't be the real effect, and I think what is happening is the model dividing credit among features that say the same thing. In M1 the largest VIF is `r sprintf("%.1f", max_vif("M1"))`, and the PCA scores in M3 have a largest VIF of `r sprintf("%.2f", max_vif("M3"))`, because principal components are built to be uncorrelated. That is the cleanest demonstration I have of what PCA is for.
 
-So the answer to Part 6.3 is that neither PCA scores nor clusters help. M3 (PCA) has a CV AUC of `r sprintf("%.3f", pick("M3", "cv_auc"))` against `r sprintf("%.3f", pick("M1", "cv_auc"))` for M1, which is a tie. M4 (adding the cluster) is `r sprintf("%.3f", pick("M4", "cv_auc"))`, which is a hair worse. There is a reason to expect that. The clusters were built from features that include recency, so a cluster label partly carries recency, and putting it in the model is partly circular. It would be a mistake to read a gain from M4 as the clusters adding information.
+So the answer to Part 6.3 is that neither PCA scores nor clusters help. M3 (PCA) has a CV AUC of `r sprintf("%.3f", pick("M3", "cv_auc"))` against `r sprintf("%.3f", pick("M1", "cv_auc"))` for M1, which is a tie. M4 (adding the cluster) is `r sprintf("%.3f", pick("M4", "cv_auc"))`, which is a hair worse. There is a reason to expect that. The clusters were built from features that include recency, so a cluster label partly carries recency, and putting it in the model is partly circular. I wouldn't read a gain from M4 as the clusters adding information.
 
 ```{r}
 #| label: fig-odds-ratios
@@ -1605,13 +1605,13 @@ ggplot(calibration, aes(mean_predicted, observed_lapse_rate)) +
   theme_journey()
 ```
 
-The calibration chart says the probabilities are honest. The riskiest tenth of households were predicted to lapse `r pct0(calibration$mean_predicted[10])` of the time and `r pct0(calibration$observed_lapse_rate[10])` did. That matters for the budget, because I use these probabilities directly as dollars of expected loss.
+The calibration chart suggests the probabilities are pretty honest. The riskiest tenth of households were predicted to lapse `r pct0(calibration$mean_predicted[10])` of the time and `r pct0(calibration$observed_lapse_rate[10])` did. That matters for the budget, because I use these probabilities directly as dollars of expected loss.
 
 ## Choosing the probability cutoff
 
 The usual cutoff of 0.5 is the wrong one here. It means "only flag a household that is more likely to leave than stay", and when `r pct0(overall_return_rate)` of households stay, that almost never happens. At 0.5 the model flags `r cutoff_of("fixed")$flagged[cutoff_of("fixed")$cutoff == 0.5]` households and catches `r cutoff_of("fixed")$lapses_caught[cutoff_of("fixed")$cutoff == 0.5]` of the `r total_lapses` lapses, which is `r pct0(cutoff_of("fixed")$recall[cutoff_of("fixed")$cutoff == 0.5])`.
 
-So I set the cutoff by cost. A contact is worth making when its expected payoff is at least its cost. A contact costs `r dollar2(contact_cost)`. If a household lapses, the margin I lose is `r pct0(margin)` of its yearly spending, and the median household spends `r dollar0(logistic_results$median_annual_value)` a year. Outreach saves `r pct0(save_rate)` of would-be lapsers. Multiplying those three together, a household that might lapse is worth `r dollar2(logistic_results$missed_lapse_cost)` in expected saved margin if I contact it and it was going to leave. The break-even risk is the contact cost divided by the contact cost plus that figure, which is **`r sprintf("%.3f", logistic_results$cost_cutoff)`**. Any household with a chance of lapsing above about `r pct0(logistic_results$cost_cutoff)` is worth a contact.
+So I set the cutoff by cost. A contact is worth making when its expected payoff is at least its cost. A contact costs `r dollar2(contact_cost)`. If a household lapses, the margin I lose is `r pct0(margin)` of its yearly spending, and the median household spends `r dollar0(logistic_results$median_annual_value)` a year. Outreach saves `r pct0(save_rate)` of would-be lapsers. Multiplying those three together, a household that might lapse is basically worth `r dollar2(logistic_results$missed_lapse_cost)` in expected saved margin if I contact it and it was going to leave. The break-even risk is the contact cost divided by the contact cost plus that figure, which is **`r sprintf("%.3f", logistic_results$cost_cutoff)`**. Any household with a chance of lapsing above about `r pct0(logistic_results$cost_cutoff)` is worth a contact.
 
 I also found the cutoff that statistics alone would pick, the one that maximizes recall plus specificity (Youden's J). It lands at `r sprintf("%.3f", logistic_results$youden_cutoff)`. Two very different ways of thinking about the problem agree to within half a percentage point, which is why I trust 0.05 more than if only one of them said so.
 
@@ -1726,7 +1726,7 @@ I checked the same thing once on the test set, where it matters most that I have
 
 ## Does it work in every segment?
 
-The spec warns that a model can have a good overall AUC and still do badly in a smaller group, so I checked. This is the out-of-fold AUC inside each segment, with a bootstrap interval.
+The assignment warns that a model can have a good overall AUC and still do badly in a smaller group, so I checked. This is the out-of-fold AUC inside each segment, with a bootstrap interval.
 
 ```{r}
 #| label: fig-segment-auc
@@ -1851,7 +1851,7 @@ ggplot(curve_data, aes(k, value)) +
 
 **What happened.** The shuffled data, which has no groups, still gets a silhouette of `r sprintf("%.2f", silhouette_of("Shuffled", 2))` at k = 2. The real data gets `r sprintf("%.2f", silhouette_of("Real", 2))`. At k = 4 it is `r sprintf("%.2f", silhouette_of("Real", 4))` against `r sprintf("%.2f", silhouette_of("Shuffled", 4))`, and the 20 shuffles range from `r sprintf("%.2f", null_band$silhouette_low[null_band$k == 4])` to `r sprintf("%.2f", null_band$silhouette_high[null_band$k == 4])`. So the real data does better than the shuffled data at k = 4, outside the whole band, but not by a lot. At k = 6 and k = 7 the real data is inside the band, which means silhouette has nothing to say there. The within-cluster spread tells the same story. At k = 4 it is `r n0(round(within_of("Real", 4)))` for the real data and `r n0(round(within_of("Shuffled", 4)))` for the shuffled one.
 
-**What I took away.** These segments are not four natural kinds of customer. They are a useful way of cutting up a continuous range of customers. That does not make them useless, since a business needs a few groups it can act on, and section 5 already showed they are stable. But it changes how I describe them. They are groups that are useful, and not types that exist. A high silhouette alone would have fooled me.
+**What I took away.** These segments are not four natural kinds of customer. They are a useful way of cutting up a continuous range of customers. That does not make them useless, since a business needs a few groups it can act on, and section 5 already showed they are stable. But it changes how I describe them. They are useful groups, and I don't think they are types of customer that really exist. A high silhouette alone would have fooled me.
 
 ## C7. Does a fancier model win?
 
@@ -1961,13 +1961,13 @@ ggplot() +
 
 **What happened.** The `r n0(campaign_overall$households[campaign_overall$got_campaign])` households that got a campaign came back `r pct1(campaign_overall$return_rate[campaign_overall$got_campaign])` of the time, against `r pct1(campaign_overall$return_rate[!campaign_overall$got_campaign])` for the `r n0(campaign_overall$households[!campaign_overall$got_campaign])` that did not. That is a gap of `r sprintf("%.1f", 100 * curiosity_campaigns$overall_gap)` points. But the median nine-month spend was `r dollar0(campaign_overall$median_spend[campaign_overall$got_campaign])` for targeted households and `r dollar0(campaign_overall$median_spend[!campaign_overall$got_campaign])` for the rest. Inside each tenth of spending the average gap falls to `r sprintf("%.1f", 100 * curiosity_campaigns$within_decile_gap)` points. In `r sum(campaign_deciles$gap < 0, na.rm = TRUE)` of the `r nrow(campaign_deciles)` deciles the gap flips, and the households without a campaign returned more. At the top, only `r campaign_deciles$households_none[campaign_deciles$spend_decile == 10]` households in the top decile had no campaign, so there is very little to compare against.
 
-**What I took away.** Most of the campaign effect disappears once I compare people who spent about the same. That is why the spec warns against putting the money on the households most likely to return, and why my plan holds back a randomized test cell. This also answers the spec's question about what experiment would show that spending caused extra purchases. Looking back at who got a campaign cannot do it. Only a random holdout can.
+**What I took away.** Most of the campaign effect disappears once I compare people who spent about the same. That is why the assignment warns against putting the money on the households most likely to return, and why my plan holds back a randomized test cell. This also answers the assignment's question about what experiment would show that spending caused extra purchases. I don't think looking back at who got a campaign can answer that. A random holdout is what would.
 
 ## C13. How much of the money would be wasted?
 
 **The question.** If the company used the naive plan and put the money where predicted return is highest, how much of it would go to people who were going to come back anyway?
 
-**What I expected.** The spec says a high predicted return is not the same as a good marketing opportunity. I agreed, but I wanted a dollar amount, and I expected my plan to be far better than the naive one.
+**What I expected.** The assignment says a high predicted return is not the same as a good marketing opportunity. I agreed, but I wanted a dollar amount, and I expected my plan to be far better than the naive one.
 
 I built the naive plan by splitting the $900,000 across segments in proportion to each segment's total predicted chance of returning, and spreading it evenly inside a segment. A sure returner is a household under `r pct0(curiosity_wasted$sure_returner_cutoff)` likely to lapse. The chart in the [budget section](#sec-budget) shows how each plan splits the money. Here I wanted to add the margin each one would save. A household's chance of lapsing times its yearly margin times the save rate is the most a program could recover from it, and spending part of a full program's cost recovers that share.
 
@@ -2033,12 +2033,12 @@ ggplot(optimizer_data, aes(share, plan, fill = segment)) +
 
 **What happened.** With flat growth the optimizer gives heavy loyal `r pct0(optimizer_share("Optimizer, flat growth", "Heavy loyal"))` of the money. With room to grow it gives them `r pct0(optimizer_share("Optimizer, room to grow", "Heavy loyal"))`, and occasional shoppers get `r pct0(optimizer_share("Optimizer, room to grow", "Occasional shoppers"))`, because their gap to the heavy loyal median is huge even though a household that spends `r dollar0(budget_results$budget$median_annual_spend[1])` a year is not realistically becoming one that spends $2,500. My value-at-risk plan gives heavy loyal `r pct0(optimizer_share("My value-at-risk plan", "Heavy loyal"))`.
 
-**What I took away.** An optimizer is only as good as the one number I cannot check. Each run is mathematically optimal and they still flatly disagree, because each one chases whichever assumption is biggest. That is why I went with value at risk, which only depends on things the data actually measured, and a test cell to learn the growth effect for real instead of assuming it. It is also my clearest answer to the spec's question about assumptions.
+**What I took away.** The way I see it, an optimizer is only as good as the one number I can't check. Each run is mathematically optimal and they still flatly disagree, because each one chases whichever assumption is biggest. That is why I went with value at risk, which only depends on things the data actually measured, and a test cell to learn the growth effect for real instead of assuming it. It is also my clearest answer to the assignment's question about assumptions.
 
 
 # The 10 questions {#sec-questions}
 
-These are the ten questions the spec ends with, answered short. Each one points back to the section that has the evidence.
+These are the ten questions the assignment ends with. I kept each answer short and linked it to the section that has the evidence.
 
 **1. What does PC1 represent, and what is the evidence?** PC1 is engagement. Trips, total spend, distinct products, and categories bought all load between `r sprintf("%.2f", loading_of("frequency", "PC1"))` and `r sprintf("%.2f", max(loadings_wide$PC1))` on it, and days since the last trip loads at `r sprintf("%.2f", loading_of("recency", "PC1"))`. PC1 also correlates `r sprintf("%.2f", pc1_spend_correlation)` with the log of total spend, and lapsed households score lower on it than returned ones (`r sprintf("%.2f", lapsed_pc1)` against `r sprintf("%.2f", returned_pc1)`). The evidence is in [the PCA section](#sec-pca).
 
@@ -2054,7 +2054,7 @@ These are the ten questions the spec ends with, answered short. Each one points 
 
 **7. Why is an equal allocation not automatically reasonable?** Equal sounds fair, but it is another arbitrary rule. Splitting the `r dollar0(spendable_budget)` equally by segment would give a fading at-risk customer `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Fading, at risk"])` and a heavy loyal customer `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Heavy loyal"])`, for segments whose expected loss per customer is nowhere near equal. Even an equal split per customer, `r dollar2(equal_per_customer)` each, ignores that fading at-risk households carry `r dollar2(risk_of("Fading, at risk"))` of value at risk and the others about `r dollar0(round(other_risk))`. See [the budget](#sec-budget).
 
-**8. What assumptions am I making?** The ones that matter most are that a contact costs `r dollar2(contact_cost)`, that a household's margin is `r pct0(margin)` of its spending, that outreach saves `r pct0(save_rate)` of the households that would have lapsed, and that the panel stands for a customer base `r n0(scale_factor)` times its size. I also assume that last year's spending is a fair guide to next year's, and that an action reaches the households I picked and nobody else. The sensitivity table moves each one to both ends of its range, and I do not claim any of them is known. See [the budget](#sec-budget).
+**8. What assumptions am I making?** The ones that matter most are that a contact costs `r dollar2(contact_cost)`, that a household's margin is `r pct0(margin)` of its spending, that outreach saves `r pct0(save_rate)` of the households that would have lapsed, and that the panel stands for a customer base `r n0(scale_factor)` times its size. I also assume that last year's spending is a fair guide to next year's, and that an action reaches the households I picked and nobody else. The sensitivity table moves each one to both ends of its range, and I don't think any of them is known for sure. See [the budget](#sec-budget).
 
 **9. What additional information would improve the decision?** The biggest gap is how households respond to marketing, because the data has no record of anyone being contacted. I would also want the real margin by category, the actual cost of each action, and what a household spends at other stores, since a household that looks lapsed here may just have moved some of its shopping. A longer history would let me tell a fading household from one that shops seasonally. The data covers `r n0(nrow(customers))` households over one year, and that is not much to build on.
 
