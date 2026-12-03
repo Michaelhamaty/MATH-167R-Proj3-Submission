@@ -1,0 +1,2061 @@
+---
+title: "Project 3: Customer Segmentation, Retention Modeling, and Marketing Allocation"
+subtitle: "Using PCA, k-means clustering, and logistic regression to make a $1 million marketing decision"
+author: "Michael Hamaty"
+date: "December 2, 2026"
+date-format: "MMMM D, YYYY"
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-title: "Contents"
+    toc-depth: 2
+    code-fold: true
+    code-summary: "View R code"
+    theme: none
+    css: report.css
+    embed-resources: true
+    fig-align: center
+    html-table-processing: none
+execute:
+  echo: true
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    dev: "ragg_png"
+    dpi: 200
+    fig.width: 8
+    fig.height: 5
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# Packages and the chart theme.
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(knitr)
+source("R/theme.R")
+source("R/settings.R")
+
+# Every result the report uses was saved by the scripts in R/. The report only reads.
+customers <- readRDS("output/customers_scored.rds")
+data_facts <- readRDS("output/data_facts.rds")
+aisle_spend <- readRDS("output/aisle_spend.rds")
+pca_results <- readRDS("output/pca_results.rds")
+kmeans_results <- readRDS("output/kmeans_results.rds")
+logistic_results <- readRDS("output/logistic_results.rds")
+segments <- readRDS("output/segments.rds")
+budget_results <- readRDS("output/budget_results.rds")
+pca_features <- readRDS("output/pca_features.rds")
+curiosity_silhouette <- readRDS("output/curiosity_silhouette.rds")
+curiosity_models <- readRDS("output/curiosity_models.rds")
+curiosity_campaigns <- readRDS("output/curiosity_campaigns.rds")
+curiosity_wasted <- readRDS("output/curiosity_wasted.rds")
+curiosity_optimizer <- readRDS("output/curiosity_optimizer.rds")
+
+# Short formatters, so the prose and the tables write numbers the same way.
+dollar0 <- label_dollar(accuracy = 1)
+dollar2 <- label_dollar(accuracy = 0.01)
+pct0 <- label_percent(accuracy = 1)
+pct1 <- label_percent(accuracy = 0.1)
+n0 <- label_comma()
+
+# Readable names for the charts and tables.
+feature_labels <- c(
+  recency = "Days since last trip", frequency = "Trips", monetary = "Total spend",
+  avg_basket = "Average basket", product_diversity = "Distinct products",
+  category_count = "Categories bought", private_share = "Store-brand share",
+  discount_share = "Discount share", fresh_share = "Fresh share",
+  home_health_share = "Home and health share", store_count = "Stores visited",
+  spend_trend = "Spend trend"
+)
+
+# One table style for the whole report. Takes a table, a caption, and the alignment.
+show_table <- function(table, caption, align = NULL) {
+  kable(table, format = "html", caption = caption, align = align)
+}
+
+overall_return_rate <- mean(customers$retained)
+segment_order <- segments$segment_order
+segment_colors <- segments$segment_colors
+```
+
+```{r}
+#| label: values
+#| include: false
+
+# Values the prose quotes, each pulled from a saved result. They sit here so the summary
+# at the top and the sections below read the same numbers.
+
+# The logistic models.
+# Values the prose and tables below quote, each pulled from a saved result.
+compare <- logistic_results$model_comparison
+chosen <- logistic_results$chosen_model
+pick <- function(model, column) compare[[column]][compare$model == model]
+test_metric <- function(row) logistic_results$test_metrics_at_cutoff[row, ]
+vif_of <- function(model, term) {
+  logistic_results$vif_table$vif[logistic_results$vif_table$model == model &
+                                   logistic_results$vif_table$term == term]
+}
+max_vif <- function(model) {
+  max(logistic_results$vif_table$vif[logistic_results$vif_table$model == model])
+}
+cutoff_of <- function(kind) {
+  logistic_results$cutoff_table[logistic_results$cutoff_table$model == chosen &
+                                  logistic_results$cutoff_table$kind == kind, ]
+}
+total_lapses <- sum(customers$retained == 0)
+segment_auc <- segments$segment_auc
+
+# The five contenders from Curiosity.
+contender_table <- curiosity_models$table
+contender_of <- function(contender_name, column) {
+  contender_table[[column]][contender_table$contender == contender_name]
+}
+
+# The budget.
+# Values the prose and tables below quote, each pulled from a saved result.
+budget <- budget_results$budget
+segment_money <- budget_results$segment_value_at_risk
+action_plan <- budget_results$action_plan
+segment_plan <- budget_results$segment_plan
+plan_split <- budget_results$plan_split
+test_design <- budget_results$test_design
+sensitivity <- budget_results$sensitivity
+spendable_budget <- total_budget - test_reserve
+allocation_of <- function(segment_name) {
+  segment_money$allocation[segment_money$segment == segment_name]
+}
+per_customer_of <- function(segment_name) {
+  segment_money$allocation_per_customer[segment_money$segment == segment_name]
+}
+risk_of <- function(segment_name) {
+  segment_money$value_at_risk_per_customer[segment_money$segment == segment_name]
+}
+split_dollars <- function(plan_name, group_name) {
+  plan_split$dollars[startsWith(plan_split$plan, plan_name) & plan_split$group == group_name]
+}
+other_risk <- mean(
+  segment_money$value_at_risk_per_customer[segment_money$segment != "Fading, at risk"]
+)
+equal_per_customer <- spendable_budget / sum(segment_money$customers)
+```
+
+```{r}
+#| label: headline-numbers
+#| echo: false
+#| results: asis
+
+# The three headline numbers, as plain HTML.
+cat(sprintf(
+  '<div class="number-row">
+  <div class="big-number"><span class="value">%s</span><span class="label">households in the study</span></div>
+  <div class="big-number"><span class="value">%s</span><span class="label">came back in Oct to Dec</span></div>
+  <div class="big-number"><span class="value">%s</span><span class="label">to spend on marketing</span></div>
+</div>\n',
+  n0(nrow(customers)), pct0(overall_return_rate), dollar0(total_budget)
+))
+```
+
+::: {.personal-angle}
+I like projects where I get room to be creative, so on top of what the assignment asks, I kept a Curiosity section for the questions I actually wanted answered. One I kept coming back to was whether a simple model can hold its own against a more advanced one.
+:::
+
+# Executive summary {#sec-summary}
+
+My recommendation is to hold back `r dollar0(test_reserve)` to test whether the marketing works, and to split the other `r dollar0(total_budget - test_reserve)` across five segments in proportion to the margin each one is expected to lose over the next year. In practice that comes out close to the same `r dollar0(round(median(segment_money$allocation_per_customer)))` a customer for most segments, and about three times as much, `r dollar0(round(per_customer_of("Fading, at risk")))`, for the `r n0(segment_money$customers[segment_money$segment == "Fading, at risk"])` customers in the fading at-risk segment, who are worth something and slipping away. The heavy loyal customers are the biggest group and get the most dollars in total, but the least per customer, since they almost never leave. I do not claim the plan pays for itself. On retention alone it could recover at most about `r dollar0(round(budget_results$recovered_margin_one_year, -3))` of margin a year against `r dollar0(total_budget - test_reserve)` spent, so the test group is how I would find out whether it works.
+
+```{r}
+#| label: fig-budget-bars
+#| fig-height: 4
+#| fig-alt: "Horizontal bars of the allocation for each segment and the test reserve, sorted by dollars. Heavy loyal is the largest at 328 thousand dollars and fading at risk is second at 224 thousand."
+
+# Dollars for each segment and the test reserve, largest first, in each segment's own color.
+bar_data <- budget_results$budget |>
+  mutate(
+    segment = factor(segment, levels = rev(segment[order(-allocation)]))
+  )
+bar_colors <- c(segment_colors, "Test and measurement" = context_gray)
+
+ggplot(bar_data, aes(allocation, segment, fill = segment)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = paste0(dollar(allocation / 1000, accuracy = 1, suffix = "k"), " (",
+                               percent(percent_of_budget, accuracy = 1), ")")),
+            hjust = -0.1, family = chart_font, size = 3.6, color = ink_primary) +
+  scale_fill_manual(values = bar_colors, guide = "none") +
+  scale_x_continuous(labels = label_dollar(scale = 1 / 1000, suffix = "k"),
+                     limits = c(0, 420000), expand = c(0, 0)) +
+  labs(
+    title = "Most dollars go to heavy loyal, most per customer to fading at risk",
+    subtitle = "Allocation of the $1,000,000 by segment",
+    x = NULL, y = NULL,
+    caption = "Gray is the test reserve. The allocation table is in the budget section."
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+Here is what I found, and what I would want a reader to take from the report.
+
+- **Almost everyone comes back.** `r pct1(overall_return_rate)` of the `r n0(nrow(customers))` households shopped again in October to December, so the whole problem is finding the `r total_lapses` who did not. Households whose last trip was more than 90 days ago came back `r pct0(mean(customers$retained[customers$recency > 90]))` of the time.
+- **The simple model was as good as anything.** Recency, frequency, and monetary value alone (M1) had a cross-validated AUC of `r sprintf("%.3f", pick("M1", "cv_auc"))`. Using all 12 features gave `r sprintf("%.3f", pick("M2", "cv_auc"))`, the 5 PCA scores gave `r sprintf("%.3f", pick("M3", "cv_auc"))`, and adding the cluster did not help. Nine more features bought nothing, and several of them are so tied together that the larger model gets the sign of frequency wrong.
+- **A fancier model did not win.** A random forest and gradient boosting scored `r sprintf("%.3f", contender_of("Random forest", "cv_auc"))` and `r sprintf("%.3f", contender_of("Gradient boosting", "cv_auc"))` in cross-validation, below the simple model, and their test intervals overlap with it completely. Sorting households by days since their last trip catches `r contender_of("Recency rule", "lapses_caught")` of the `r total_lapses` lapses in the riskiest tenth, the same as the logistic models.
+- **Value at risk is about the same per customer, except in one place.** Four of the five segments have about `r dollar0(round(other_risk))` of expected loss per customer. Fading at risk has `r dollar2(risk_of("Fading, at risk"))`. That is why a plan driven by value at risk looks like an equal split with one group tripled.
+- **The model sorts households into risk groups, and it is weak inside a group.** The overall AUC is `r sprintf("%.2f", segments$overall_oof_auc)`. Inside any one segment it falls to between `r sprintf("%.2f", min(segment_auc$auc))` and `r sprintf("%.2f", max(segment_auc$auc))`.
+- **The test cell is not optional.** The data has no record of anyone responding to marketing, so every dollar figure rests on an assumption. A random control group in every segment is the only way to find out what the spending does.
+
+# Marketing strategy and the $1,000,000 budget {#sec-budget}
+
+The money is easy to say and hard to defend: $1,000,000, of which I hold back $100,000 to find out whether any of this works, and the other $900,000 goes to the five segments in proportion to how much margin I expect each one to lose.
+
+## Should the money be divided equally?
+
+No. An equal split assumes that every segment is worth the same, is equally likely to leave, responds to marketing the same way, and costs the same to reach. None of that is true here. Occasional shoppers lapse about `r pct0(1 - budget$predicted_return_rate[1])` of the time and spend `r dollar0(budget$median_annual_spend[1])` a year. Heavy loyal households spend `r dollar0(budget$median_annual_spend[5])` a year and lapse about `r pct1(1 - budget$predicted_return_rate[5])` of the time.
+
+I also did not want to give the money to whoever is most likely to return. Those households would come back without any help, so the money would buy nothing. A high chance of returning is not the same as a high return on marketing.
+
+So I let the money follow what we stand to lose. A household's **value at risk** is its chance of lapsing times what it is worth in margin over a year. Add that up inside each segment and the segment with more at stake gets more.
+
+## The assumptions behind every dollar
+
+This data has no margins, no costs, and no record of anyone responding to marketing, so every dollar figure rests on an assumption I made. They are all in one place, `R/settings.R`, and the report reads them from there.
+
+```{r}
+#| label: tbl-assumptions
+
+# Every money assumption in one table, with the range I test in the sensitivity table.
+assumptions_table <- tribble(
+  ~Assumption, ~Value, ~Meaning,
+  "Panel size", paste0("1% of the customer base (x", scale_factor, ")"),
+  paste0("The ", n0(nrow(customers)), " households stand for about ",
+         n0(budget_results$total_customers), " customers"),
+  "Gross margin", pct0(margin), "Share of grocery spending that is profit",
+  "Save rate", pct0(save_rate), "Share of would-be lapsers that outreach brings back",
+  "Contact cost", dollar2(contact_cost), "Cost of one contact, used to set the risk cutoff",
+  "Value horizon", paste0(value_horizon_years, " year"),
+  "How long a saved household's margin counts",
+  "Email or app message", dollar2(action_costs[["email_or_app_message"]]), "Per contact",
+  "Direct mail piece", dollar2(action_costs[["direct_mail_piece"]]), "Per contact",
+  "Digital coupon", dollar2(action_costs[["digital_coupon"]]),
+  "$5 face value, 20% redeemed, paid only when used",
+  "VIP recognition", dollar2(action_costs[["vip_recognition"]]), "Per household reached",
+  "Test reserve", dollar0(test_reserve), "Held back to test whether the marketing works"
+)
+
+show_table(assumptions_table, "The money assumptions", align = c("l", "r", "l"))
+```
+
+The first one matters most. These `r n0(nrow(customers))` households spend about `r dollar0(sum(customers$monetary) * 12 / 9)` a year, which at a `r pct0(margin)` margin is only about `r dollar0(sum(customers$monetary) * 12 / 9 * margin)` in profit. A $1,000,000 budget spread over them would be about `r dollar0(total_budget / nrow(customers))` a household, which is more than each one is worth. That makes no sense unless the panel is a sample of a much bigger customer base, which is how the Complete Journey households are usually described. So I treat the panel as 1% of the real customers and multiply every count by `r scale_factor`. It is an assumption, and I would rather write it down than quietly spend `r dollar0(total_budget / nrow(customers))` a head.
+
+I also read the $1,000,000 as the cost of one quarter's campaign, since the action mix below is a quarterly mix and the test measures the next quarter.
+
+## Where the value and the risk are
+
+```{r}
+#| label: fig-value-risk
+#| fig-height: 5.6
+#| fig-alt: "Bubble chart of five segments by predicted chance of lapsing and median yearly spend on a log scale. Occasional shoppers are far left and low, heavy loyal are far left and high, and fading at risk sit in the middle."
+
+# Each segment by how likely it is to lapse and what it is worth. Bubble size is customers.
+bubble_data <- segment_money |>
+  mutate(
+    lapse_chance = 1 - predicted_return_rate,
+    label = paste0(segment, "\n", dollar2(value_at_risk_per_customer), " at risk per customer"),
+    segment = factor(segment, levels = segment_order),
+    # Where each label goes, by hand, because three of the bubbles sit close together.
+    label_x = c(0.26, 0.03, 0.15, 0.045, 0.04),
+    label_y = c(165, 1500, 430, 270, 2500),
+    label_hjust = c(0.5, 0, 0, 0, 0)
+  )
+
+ggplot(bubble_data, aes(lapse_chance, median_annual_spend, color = segment, size = customers)) +
+  geom_point(alpha = 0.85) +
+  geom_text(aes(x = label_x, y = label_y, label = label, hjust = label_hjust), size = 3.3,
+            family = chart_font, color = ink_primary, lineheight = 1, show.legend = FALSE) +
+  scale_color_manual(values = segment_colors, guide = "none") +
+  scale_size_area(max_size = 18, guide = "none") +
+  scale_x_continuous(labels = percent, limits = c(-0.02, 0.32), breaks = c(0, 0.1, 0.2, 0.3),
+                     expand = c(0, 0)) +
+  scale_y_log10(labels = label_dollar(accuracy = 1), limits = c(50, 12000),
+                breaks = c(100, 300, 1000, 3000)) +
+  labs(
+    title = "Only fading at-risk households are valuable and likely to leave",
+    subtitle = "Predicted chance of lapsing and median yearly spend, bubbles sized by customers",
+    x = "Predicted chance of lapsing in Oct to Dec", y = "Median spend per household per year",
+    caption = paste0(n0(nrow(customers)), " households, scaled by ", scale_factor,
+                     " to customers.")
+  ) +
+  theme_journey()
+```
+
+Two segments are worth little and very likely to leave, or worth a lot and almost never leave, and those two roughly cancel out. Occasional shoppers have `r dollar2(risk_of("Occasional shoppers"))` at risk per customer. Heavy loyal have `r dollar2(risk_of("Heavy loyal"))`. Growing mid value and fading still steady land at `r dollar2(risk_of("Growing mid value"))` and `r dollar2(risk_of("Fading, still steady"))`. The one segment that breaks the pattern is fading at risk, at `r dollar2(risk_of("Fading, at risk"))` a customer, about `r sprintf("%.1f", risk_of("Fading, at risk") / other_risk)` times the others. I did not expect four of the five to come out so close. It means that value at risk, which sounds like a fancy rule, ends up being close to an equal amount per customer with a tripling for the people who are drifting away.
+
+## The budget table
+
+```{r}
+#| label: tbl-budget
+
+# The required budget table (spec 7.3): one row per segment, then the test reserve and a total.
+budget_table <- budget |>
+  transmute(
+    Segment = segment,
+    Customers = n0(customers),
+    `Predicted return rate` = pct0(predicted_return_rate),
+    `Value measure` = if_else(
+      is.na(median_annual_spend), "",
+      paste0(dollar0(median_annual_spend), " a year, ", dollar2(value_at_risk_per_customer),
+             " at risk")
+    ),
+    `Marketing action` = action,
+    Allocation = dollar0(allocation),
+    `Percent of budget` = pct1(percent_of_budget),
+    Justification = justification
+  ) |>
+  mutate(across(everything(), \(column) {
+    if_else(is.na(column) | column %in% c("NA", "NA%"), "", column)
+  })) |>
+  bind_rows(tibble(
+    Segment = "Total", Customers = n0(sum(budget$customers, na.rm = TRUE)),
+    `Predicted return rate` = "", `Value measure` = "", `Marketing action` = "",
+    Allocation = dollar0(sum(budget$allocation)),
+    `Percent of budget` = pct0(sum(budget$percent_of_budget)), Justification = ""
+  ))
+
+kable(budget_table, format = "html", caption = "How the $1,000,000 is split",
+      align = c("l", "r", "r", "l", "l", "r", "r", "l"), table.attr = 'class="wide"')
+```
+
+`r if (budget_results$floor_applied) "The $45,000 floor lifted one segment." else paste0("The floor of ", dollar0(spend_floor_share * spendable_budget), " per segment, which is ", pct0(spend_floor_share), " of the split money, did not bind, since every segment's share was above it.")` Rounding to the nearest $1,000 `r if (budget_results$rounding_leftover == 0) "left nothing over" else paste0("left ", dollar0(budget_results$rounding_leftover), ", which went to ", budget_results$rounding_segment)`, so the table totals exactly `r dollar0(sum(budget$allocation))`.
+
+```{r}
+#| label: budget-checks
+#| include: false
+
+# Checkpoint (D15): the table totals exactly and no segment is under the floor.
+stopifnot(sum(budget$allocation) == total_budget)
+stopifnot(all(budget$allocation[budget$segment != "Test and measurement"] >=
+                spend_floor_share * spendable_budget))
+cat("Budget total:", sum(budget$allocation), "\n")
+```
+
+## The six things the spec asks me to explain
+
+**1. Why each segment got its allocation.** Each one got its share of the value at risk. Heavy loyal gets `r dollar0(allocation_of("Heavy loyal"))`, the most in total, because it is `r pct0(segment_money$customers[segment_money$segment == "Heavy loyal"] / sum(segment_money$customers))` of the customers and each of them carries about the same risk as everyone else. Fading at risk gets `r dollar0(allocation_of("Fading, at risk"))`, which is `r pct0(segment_money$share_of_spendable[segment_money$segment == "Fading, at risk"])` of the money for only `r pct0(segment_money$customers[segment_money$segment == "Fading, at risk"] / sum(segment_money$customers))` of the customers. Occasional shoppers get `r dollar0(allocation_of("Occasional shoppers"))`, fading still steady `r dollar0(allocation_of("Fading, still steady"))`, and growing mid value `r dollar0(allocation_of("Growing mid value"))`.
+
+**2. Why it is not equal.** Splitting the $900,000 equally by segment would give each `r dollar0(spendable_budget / 5)`, which is `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Heavy loyal"])` per heavy loyal customer and `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Fading, at risk"])` per fading at-risk customer. That is arbitrary. Splitting equally per customer would give everyone `r dollar2(equal_per_customer)`. My plan is `r dollar2(min(segment_money$allocation_per_customer))` to `r dollar2(sort(segment_money$allocation_per_customer)[4])` in four segments and `r dollar2(per_customer_of("Fading, at risk"))` for fading at risk. So the plan is close to equal per customer, with about triple for the one group that is both worth keeping and slipping.
+
+**3. Why the highest predicted-return group did not get the most per customer.** Heavy loyal households are the most likely to return (`r pct1(budget$predicted_return_rate[budget$segment == "Heavy loyal"])`). In total dollars they get the most, but that is only because they are the biggest group. Per customer they get `r dollar2(per_customer_of("Heavy loyal"))`, the lowest of any segment. The chart below compares my plan with a plan that follows predicted return. The naive plan puts `r dollar0(round(split_dollars("Naive", "Sure returners"), -3))` (`r pct0(split_dollars("Naive", "Sure returners") / spendable_budget)`) on households under `r pct0(budget_results$sure_returner_cutoff)` likely to lapse. Mine puts `r dollar0(round(split_dollars("My", "Sure returners"), -3))` (`r pct0(split_dollars("My", "Sure returners") / spendable_budget)`) there. That is better, but not as much better as I would like, and I will say why below.
+
+```{r}
+#| label: fig-naive-plan
+#| fig-height: 4.2
+#| fig-alt: "Two panels of horizontal bars showing how the 900 thousand dollars is split among flagged at-risk households, everyone else, and households under 2% likely to lapse. The naive plan puts 532 thousand on the sure returners and my plan puts 412 thousand."
+
+# How each plan splits the $900,000 across households at three risk levels.
+split_data <- plan_split |>
+  mutate(
+    plan_name = if_else(startsWith(plan, "Naive"),
+                        "A plan that follows who is most likely to return",
+                        "My value-at-risk plan"),
+    plan_name = factor(plan_name, levels = c("A plan that follows who is most likely to return",
+                                             "My value-at-risk plan")),
+    group = factor(group, levels = rev(c("Flagged at risk", "Everyone else", "Sure returners"))),
+    sure = group == "Sure returners"
+  )
+
+ggplot(split_data, aes(dollars, group, fill = sure)) +
+  geom_col(width = 0.65) +
+  geom_text(aes(label = paste0(dollar(dollars / 1000, accuracy = 1, suffix = "k"), " (",
+                               percent(dollars / spendable_budget, accuracy = 1), ")")),
+            hjust = -0.1, family = chart_font, size = 3.4, color = ink_primary) +
+  facet_wrap(~ plan_name, ncol = 1, labeller = label_wrap_gen(60)) +
+  scale_fill_manual(values = c(`TRUE` = series_colors[["terracotta"]], `FALSE` = context_gray),
+                    guide = "none") +
+  scale_x_continuous(labels = label_dollar(scale = 1 / 1000, suffix = "k"),
+                     limits = c(0, 700000), expand = c(0, 0)) +
+  labs(
+    title = "Both plans spend heavily on households likely to return anyway",
+    subtitle = paste0("Dollars of the $900,000 by chance of lapsing. Sure returners are under ",
+                      pct0(budget_results$sure_returner_cutoff), " likely to lapse"),
+    x = NULL, y = NULL,
+    caption = paste0(n0(nrow(customers)), " households. Flagged means at least ",
+                     sprintf("%.2f", logistic_results$cost_cutoff), " chance of lapsing.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+The honest part is that I still send about `r dollar0(round(split_dollars("My", "Sure returners"), -3))` toward households that are very unlikely to leave. The reason is that the plan pays for cheap, quiet contacts across the whole heavy loyal segment (an email costs `r dollar2(action_costs[["email_or_app_message"]])`), and that segment is `r pct0(segment_money$customers[segment_money$segment == "Heavy loyal"] / sum(segment_money$customers))` of the customers. I could cut that money, but then I would have no evidence for what happens to the best customers when I stop talking to them. That is a question for the test cell below, not one I can settle from this data.
+
+**4. The marketing action for each group.** This is the action mix. It is a quarterly count of each action per customer, and the cost of the mix for each group has to fit inside the segment's allocation. If it did not fit, the mix would shrink and the allocation would stay.
+
+```{r}
+#| label: tbl-actions
+
+# The quarterly mix per customer in each group, with its cost for the whole panel scaled up.
+action_table <- action_plan |>
+  filter(households > 0) |>
+  transmute(
+    Segment = segment,
+    Group = if_else(group == "flagged", "Flagged at risk", "Everyone else"),
+    `Panel households` = n0(households),
+    Emails = emails, Mailers = mailers, Coupons = coupons,
+    `VIP share` = pct0(vip),
+    `Cost per customer` = dollar2(cost_per_customer),
+    `Plan cost` = dollar0(plan_cost)
+  )
+
+show_table(action_table, "The quarterly action mix and what it costs",
+           align = c("l", "l", rep("r", 7)))
+```
+
+```{r}
+#| label: tbl-plan-fit
+
+# Does each segment's plan fit inside its allocation? (D16 checkpoint)
+plan_fit_table <- segment_plan |>
+  transmute(
+    Segment = segment,
+    `Plan cost` = dollar0(plan_cost),
+    Allocation = dollar0(allocation),
+    `Share of allocation used` = pct0(share_of_allocation_used)
+  )
+stopifnot(all(segment_plan$plan_cost <= segment_plan$allocation))
+
+show_table(plan_fit_table, "Every segment's plan fits inside its allocation",
+           align = c("l", "r", "r", "r"))
+```
+
+Fading at risk gets the full win-back: `r action_plan$emails[action_plan$segment == "Fading, at risk" & action_plan$group == "flagged"]` emails, `r action_plan$mailers[action_plan$segment == "Fading, at risk" & action_plan$group == "flagged"]` mailers, and `r action_plan$coupons[action_plan$segment == "Fading, at risk" & action_plan$group == "flagged"]` coupons per customer, at `r dollar2(action_plan$cost_per_customer[action_plan$segment == "Fading, at risk" & action_plan$group == "flagged"])`. Occasional shoppers get only emails and a coupon, since a mailer would cost more than they are worth. Heavy loyal households get quiet emails, and about one in eleven gets recognition, with no discounts. A few flagged heavy loyal households (`r action_plan$households[action_plan$segment == "Heavy loyal" & action_plan$group == "flagged"]` of them) get the full recognition treatment, because if a valuable customer is flagged I would rather show up. Whatever each plan leaves over (`r dollar0(sum(segment_plan$allocation - segment_plan$plan_cost))` in total) stays unspent as a cushion.
+
+**5. What would show that the campaign worked.** Two numbers, both measured against the control group in the quarter after the campaign. The first is the return rate among households I flagged as at risk. The second is spending per household. The return rate is the clean one for the fading and occasional segments, where there is room to move. Spending per household is the one that matters for the others, since almost all of them return anyway and only a change in how much they buy would show up.
+
+**6. How I would test whether the spending caused extra purchases.** I would hold back a random 10% of households in every segment, with no campaign at all, and compare them with the treated 90%. Random is the important word. If I compared flagged households with unflagged ones, I would be comparing different kinds of customers. The $100,000 test reserve pays for the control group's measurement and for making sure the assignment is really random.
+
+```{r}
+#| label: tbl-test-design
+
+# How big a difference in return rate each segment's control group could detect.
+test_table <- test_design |>
+  transmute(
+    Segment = segment,
+    Customers = n0(customers),
+    `Control group` = n0(control_customers),
+    `Return rate today` = pct1(return_rate),
+    `Smallest difference detectable` = paste0(
+      sprintf("%.1f", 100 * detectable_difference), " points")
+  )
+
+show_table(test_table, "What a 10% control group in each segment could detect",
+           align = c("l", "r", "r", "r", "r"))
+```
+
+The last column uses a 5% two-sided test with 80% power. It says that for fading at risk, a lift in the return rate of about `r sprintf("%.1f", 100 * test_design$detectable_difference[test_design$segment == "Fading, at risk"])` points would show up, which is small compared with the gap I hope to close (their return rate is `r pct0(test_design$return_rate[test_design$segment == "Fading, at risk"])` against `r pct0(overall_return_rate)` overall). For heavy loyal households the room to move is tiny, since `r pct1(test_design$return_rate[test_design$segment == "Heavy loyal"])` already return, so the test for them has to be about spending.
+
+## Will it pay for itself?
+
+I cannot say, and this is the number I would worry about most. If outreach saves `r pct0(save_rate)` of the households that would have lapsed, the most margin I could keep from retention alone is about `r dollar0(round(budget_results$recovered_margin_one_year, -3))` over a year, or `r dollar0(round(budget_results$recovered_margin_three_years, -3))` if a saved household stays three years. Both are smaller than the $900,000 I would spend, and they are ceilings. The plan only funds part of a full program for most households, and in the Curiosity section I work out that the plan would save about `r dollar0(round(curiosity_wasted$summary$recovered_margin[2], -3))` a year. So either the plan pays off through households spending more, which this data cannot measure, or it does not pay off. The test cell exists to find out which. I would rather say that openly than pretend the numbers already prove it.
+
+## How much do the assumptions matter?
+
+```{r}
+#| label: tbl-sensitivity
+
+# Move one assumption at a time to each end of its range and see what changes.
+setting_names <- c(
+  baseline = "Baseline", scale_factor = "Panel scale", margin = "Margin",
+  save_rate = "Save rate", contact_cost = "Contact cost",
+  value_horizon_years = "Value horizon (years)"
+)
+sensitivity_table <- sensitivity |>
+  transmute(
+    Setting = setting_names[setting],
+    Value = if_else(setting == "baseline", "",
+                    if_else(setting %in% c("margin", "save_rate"), pct0(level),
+                            if_else(setting == "contact_cost", dollar2(level),
+                                    as.character(level)))),
+    Cutoff = sprintf("%.3f", cutoff),
+    `Fading at risk flagged` = flagged_in_fading,
+    `1-year recovered margin` = dollar0(recovered_margin),
+    `Occasional shoppers` = pct0(`Occasional shoppers`),
+    `Fading, still steady` = pct0(`Fading, still steady`),
+    `Fading, at risk` = pct0(`Fading, at risk`),
+    `Growing mid value` = pct0(`Growing mid value`),
+    `Heavy loyal` = pct0(`Heavy loyal`)
+  )
+
+show_table(sensitivity_table, "Each assumption moved alone to the low and high end of its range",
+           align = c("l", "r", "r", "r", "r", rep("r", 5)))
+```
+
+The last five columns are each segment's share of the $900,000. Two assumptions, the panel scale and the value horizon, change the dollars but do not move a single share, since they multiply every segment's value at risk by the same amount. Margin, save rate, and contact cost move the shares only through the cutoff. A higher margin or save rate, or a lower contact cost, lowers the cutoff, so more of cluster 2 is flagged and the at-risk segment grows at the expense of fading still steady. The recovered margin scales directly with the panel scale, the horizon, the save rate, and the margin. At half the panel size it is `r dollar0(sensitivity$recovered_margin[sensitivity$setting == "scale_factor" & sensitivity$end == "low"])`, and at double it is `r dollar0(sensitivity$recovered_margin[sensitivity$setting == "scale_factor" & sensitivity$end == "high"])`. The heavy loyal and occasional shoppers shares barely change in any row, which is the part I find reassuring.
+
+
+# Data and customer-level features {#sec-data}
+
+I used the full Complete Journey transactions, which is `r n0(data_facts$raw_lines)` lines, and not the `transactions_sample` table that comes with the package. The sample keeps about one item per basket, so trips, spending, and product counts would all come out too small. The products, demographics, and campaign tables come from the `completejourney` package.
+
+## The time split and who is in the study
+
+The feature period is Jan 1 to Sep 30, 2017, and the holdout is Oct 1 to Dec 31. A household counts as returned if it made at least one purchase of any kind in the holdout, and gas counts, because someone who stops for fuel in November still came back to the store.
+
+`r n0(data_facts$households_with_a_trip)` households had a trip in the feature period. I dropped `r length(data_facts$households_dropped)` of them (IDs `r paste(data_facts$households_dropped, collapse = ", ")`) because everything they bought was fuel, so there is no grocery behavior to describe. Another `r data_facts$households_holdout_only` households only show up in October to December, and with no history there is nothing to learn from, so they are not in the study either. That leaves `r n0(nrow(customers))` households. `r n0(sum(customers$retained == 1))` of them returned, which is `r pct1(overall_return_rate)`, and `r sum(customers$retained == 0)` did not.
+
+```{r}
+#| label: fig-recency-bands
+#| fig-alt: "Bar chart of the share of households who returned, for six bands of days since the last trip. The share falls from 99% to 57%."
+
+# Group households by how long ago their last trip was.
+recency_bands <- customers |>
+  mutate(band = cut(
+    recency,
+    breaks = c(-1, 7, 14, 30, 60, 90, 300),
+    labels = c("0-7", "8-14", "15-30", "31-60", "61-90", "Over 90")
+  )) |>
+  group_by(band) |>
+  summarise(households = n(), lapses = sum(retained == 0), return_rate = mean(retained)) |>
+  mutate(
+    axis_label = paste0(band, "\nn = ", comma(households)),   # band name over its count
+    axis_label = factor(axis_label, levels = axis_label)      # keep band order
+  )
+
+# Only the over-90 band is highlighted, every other bar is context.
+ggplot(recency_bands, aes(x = axis_label, y = return_rate)) +
+  geom_col(aes(fill = band == "Over 90"), width = 0.7) +
+  geom_text(
+    aes(label = percent(return_rate, accuracy = 1)),
+    vjust = -0.6, family = chart_font, color = ink_primary, size = 3.6
+  ) +
+  scale_fill_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                    guide = "none") +
+  scale_y_continuous(labels = percent, limits = c(0, 1.08), expand = c(0, 0)) +
+  labs(
+    title = "Almost everyone comes back, until a month or so goes by",
+    subtitle = paste0("Share of households who shopped again in Oct to Dec, ",
+                      "by days since their last trip before Oct 1"),
+    x = "Days since last trip (and households in each band)", y = NULL,
+    caption = paste0(comma(nrow(customers)), " households.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.x = element_blank())
+```
+
+The thing that stands out most to me is recency. Households whose last trip was within a week came back `r pct0(recency_bands$return_rate[1])` of the time. Once a month has passed with no trip the rate drops to `r pct0(recency_bands$return_rate[4])`, and for the `r recency_bands$households[6]` households who had been gone more than 90 days it was only `r pct0(recency_bands$return_rate[6])`. That is a big reason recency ends up being such a strong predictor later on. It also worries me a little, because recency is almost the same thing as the outcome, and I come back to that in [section 7](#sec-logistic).
+
+I do not use demographics for any modeling. Only `r sum(!is.na(customers$household_size))` households have them, and those households came back `r pct1(data_facts$demographics_comparison$return_rate[data_facts$demographics_comparison$has_demographics])` of the time, which is `r data_facts$demographics_comparison$lapsed[data_facts$demographics_comparison$has_demographics]` households who did not return. A model on just those would have nothing to predict. They also spend about `r round(data_facts$demographics_comparison$median_spend[data_facts$demographics_comparison$has_demographics] / data_facts$demographics_comparison$median_spend[!data_facts$demographics_comparison$has_demographics], 1)` times as much (comparing the median household in each group), so I think of them as the loyal third who were willing to fill out a survey and not as a random slice of customers. That is also why `family_size` from the spec's feature list is not one of my features. I use demographics to describe segments only, and any table that uses them says how many households it is based on.
+
+## Fuel, miscellaneous items, and product rollups
+
+Not every trip is a grocery trip. About `r pct1(data_facts$fuel_or_misc_only_trip_share)` of trips in the feature period were only fuel or miscellaneous items like gift cards. A $40 fill-up would look like a big basket and inflate a household's spending, and I don't think that says anything about how someone shops for groceries. So these trips count toward returning, recency, and the number of stores visited, but they are left out of trips, spending, basket size, and every other feature.
+
+```{r}
+#| label: fig-aisle-spend
+#| fig-height: 2.8
+#| fig-alt: "One stacked horizontal bar of where feature-period spending went: pantry food 58%, fresh food 19%, home and health 14%, fuel 7%, everything else 2%."
+
+# One bar for all spending, split into the five aisles from the aisle map. Each slice
+# gets a start, an end, and a middle, so the order on the page is the order I choose.
+aisle_names <- c(fresh = "Fresh food", pantry = "Pantry food",
+                 home_health = "Home and\nhealth", fuel = "Fuel", non_merch = "Everything else")
+
+aisle_bar <- aisle_spend |>
+  mutate(aisle = factor(aisle, levels = names(aisle_names))) |>
+  arrange(aisle) |>
+  mutate(
+    slice_end = cumsum(share_of_spend),
+    slice_start = slice_end - share_of_spend,
+    middle = (slice_start + slice_end) / 2,
+    label = paste0(aisle_names[as.character(aisle)], "\n",
+                   percent(share_of_spend, accuracy = 0.1))
+  )
+
+# The two thin slices get their labels above and below the bar so they never overlap.
+ggplot(aisle_bar) +
+  geom_rect(
+    aes(xmin = slice_start, xmax = slice_end, ymin = 0.7, ymax = 1.3,
+        fill = aisle == "fresh"),
+    color = page_background, linewidth = 1
+  ) +
+  geom_text(
+    data = filter(aisle_bar, share_of_spend > 0.1),
+    aes(x = middle, y = 1, label = label),
+    family = chart_font, color = ink_primary, size = 3.5, lineheight = 0.95
+  ) +
+  geom_text(
+    data = filter(aisle_bar, aisle == "fuel"),
+    aes(x = middle, y = 1.36, label = label), vjust = 0,
+    family = chart_font, color = ink_primary, size = 3.5, lineheight = 0.95
+  ) +
+  geom_text(
+    data = filter(aisle_bar, aisle == "non_merch"),
+    aes(x = 1, y = 0.64, label = label), hjust = 1, vjust = 1,
+    family = chart_font, color = ink_primary, size = 3.5, lineheight = 0.95
+  ) +
+  scale_fill_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                    guide = "none") +
+  scale_x_continuous(expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0.3, 1.8)) +
+  labs(
+    title = "More than half of the money goes to pantry food, and fresh food is about a fifth",
+    subtitle = "Share of Jan to Sep spending by aisle, all households",
+    x = NULL, y = NULL,
+    caption = paste0("Spending in the feature period for ",
+                     comma(data_facts$households_with_a_trip),
+                     " households. Fuel counts here but not in the features.")
+  ) +
+  theme_journey() +
+  theme(axis.text = element_blank(), panel.grid.major = element_blank())
+```
+
+Fuel is `r pct1(aisle_spend$share_of_spend[aisle_spend$aisle == "fuel"])` of spending and the miscellaneous bucket is `r pct1(aisle_spend$share_of_spend[aisle_spend$aisle == "non_merch"])`, so leaving them out of the features changes very little.
+
+For product rollups, I did not use manufacturers directly. There are `r n0(data_facts$manufacturers_in_products)` manufacturer IDs, most of them tiny, and as columns they would just be noise. Department was also too fine, and one department (Grocery) is about half of all spending on its own. So I grouped the departments into three shopping aisles, which are fresh food, pantry food, and home and health, plus fuel and a bucket for everything else. Brand turned into a store-brand share, and product category is used for breadth.
+
+## The 12 features
+
+These are the 12 features that go into PCA and k-means. They cover the spec's behavior features (recency, frequency, monetary, basket size, product diversity, and category count) plus shopping style. I added the style features because the spec features mostly measure one thing, how much someone shops, and I wanted the later components to have something else to say. Spend trend is there because you can't call a customer lapsed or fading without some measure of their spending going down.
+
+```{r}
+#| label: tbl-features
+
+# A table with each feature's definition and its median across all households.
+feature_definitions <- c(
+  recency = "Days from the last trip of any kind to Sep 30",
+  frequency = "Number of trips with at least one grocery item",
+  monetary = "Total spending on grocery items",
+  avg_basket = "Spending per grocery trip",
+  product_diversity = "Distinct products bought",
+  category_count = "Distinct product categories bought",
+  private_share = "Share of grocery spending on store brand",
+  discount_share = "Dollars saved by discounts and coupons, as a share of the full price",
+  fresh_share = "Share of grocery spending on fresh food",
+  home_health_share = "Share of grocery spending on home and health items",
+  store_count = "Distinct stores visited, any trip",
+  spend_trend = paste("Log of Jul to Sep monthly spending over Jan to Jun monthly",
+                      "spending, each with $10 added. 0 is steady and below 0 is fading")
+)
+
+# Write each median the way a reader expects to see it.
+format_median <- function(feature, value) {
+  if (feature %in% c("monetary", "avg_basket")) return(dollar2(value))
+  if (grepl("share", feature)) return(pct1(value))
+  if (feature == "spend_trend") return(sprintf("%.2f", value))
+  as.character(round(value))
+}
+
+feature_table <- data_facts$feature_medians |>
+  mutate(
+    Feature = feature_labels[feature],
+    Definition = feature_definitions[feature],
+    Median = mapply(format_median, feature, median)
+  ) |>
+  select(Feature, Definition, Median)
+
+show_table(feature_table, "The 12 features and their medians", align = c("l", "l", "r"))
+```
+
+Most of these are in the data as long-tailed numbers. Spending runs from about $2 to over $12,000 and trips from 1 to over 700. PCA works off variance, so without any transformation a few very heavy households would end up deciding what the first component means. I took the log of the seven count and money features (log of 1 plus the value, so a zero stays zero) and left the shares alone, since they are already between 0 and 1. Then I standardized all 12. I did not cap anything. Capping means picking a cutoff and basically saying the top 1% is not real, and the top 1% is real, they are just the biggest customers.
+
+```{r}
+#| label: fig-feature-distributions
+#| fig-height: 8
+#| fig-alt: "Fourteen small histograms. Seven features shown raw on the left with long right tails, and after the log on the right with the tails pulled in."
+
+# Each long-tailed feature, raw and after the log, one histogram each.
+log_features <- pca_results$log_features
+
+raw_values <- customers |>
+  select(all_of(log_features)) |>
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |>
+  mutate(version = "Raw")
+
+logged_values <- raw_values |>
+  mutate(value = log1p(value), version = "After log(1 + x)")
+
+distribution_data <- bind_rows(raw_values, logged_values) |>
+  mutate(
+    version = factor(version, levels = c("Raw", "After log(1 + x)")),
+    panel = paste0(feature_labels[feature], ", ", tolower(version)),
+    panel = factor(panel, levels = unique(panel[order(match(feature, log_features), version)]))
+  )
+
+ggplot(distribution_data, aes(x = value)) +
+  geom_histogram(bins = 30, fill = series_colors[["slate"]], alpha = 0.85) +
+  facet_wrap(vars(panel), ncol = 2, scales = "free") +
+  labs(
+    title = "Trips and spending have long tails, and the log pulls most of them in",
+    subtitle = paste0("Histograms of the seven count and money features, ",
+                      "raw on the left and after the log on the right"),
+    x = NULL, y = "Households (each panel has its own scale)",
+    caption = paste0(comma(nrow(customers)), " households.")
+  ) +
+  theme_journey() +
+  theme(
+    strip.text = element_text(size = rel(0.85)),
+    axis.text.y = element_blank(), panel.grid.major.y = element_blank()
+  )
+```
+
+```{r}
+#| label: tbl-skewness
+
+# Skewness before and after the log. Zero means a symmetric shape and a big positive
+# number means a long right tail.
+skewness_table <- pca_results$skewness |>
+  transmute(
+    Feature = feature_labels[feature],
+    `Skewness, raw` = sprintf("%.2f", raw_skewness),
+    `Skewness, logged` = sprintf("%.2f", logged_skewness)
+  )
+
+show_table(skewness_table, "How skewed each feature is before and after the log",
+           align = c("l", "r", "r"))
+```
+
+The log fixed recency, trips, spending, and basket size. It did not help everywhere though. Categories bought was barely skewed to begin with (`r sprintf("%.2f", pca_results$skewness$raw_skewness[pca_results$skewness$feature == "category_count"])`), and the log gives it a tail on the other side (`r sprintf("%.2f", pca_results$skewness$logged_skewness[pca_results$skewness$feature == "category_count"])`). I decided the rule before building anything and I kept it for all seven, since picking features one by one after looking at them seemed worse than a small imperfection on one or two.
+
+```{r}
+#| label: fig-correlations
+#| fig-height: 6.4
+#| fig-alt: "Lower triangle heatmap of correlations between the 12 standardized features. The darkest tiles are spending, products, categories, and trips, all above 0.8."
+
+# The correlations between the features the PCA sees, lower triangle only.
+correlation_data <- as.data.frame(as.table(pca_results$feature_correlations)) |>
+  rename(feature_row = Var1, feature_column = Var2, correlation = Freq) |>
+  mutate(
+    row_number = match(feature_row, names(feature_labels)),
+    column_number = match(feature_column, names(feature_labels))
+  ) |>
+  filter(row_number > column_number) |>
+  mutate(
+    feature_row = factor(feature_labels[as.character(feature_row)], levels = rev(feature_labels)),
+    feature_column = factor(feature_labels[as.character(feature_column)], levels = feature_labels),
+    strong = abs(correlation) >= 0.8
+  )
+
+ggplot(correlation_data, aes(x = feature_column, y = feature_row, fill = correlation)) +
+  geom_tile(color = page_background, linewidth = 1) +
+  geom_text(
+    aes(label = sprintf("%.2f", correlation), fontface = if_else(strong, "bold", "plain")),
+    family = chart_font, color = ink_primary, size = 2.9
+  ) +
+  scale_fill_gradient2(low = diverging_low, mid = diverging_mid, high = diverging_high,
+                       midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+  labs(
+    title = "Spending, products, and categories all measure how much someone shops",
+    subtitle = "Correlation between the 12 standardized features. Pairs above 0.8 are in bold",
+    x = NULL, y = NULL,
+    caption = paste0(comma(nrow(customers)), " households. Count and money features are logged.")
+  ) +
+  theme_journey() +
+  theme(
+    panel.grid.major = element_blank(), legend.position = "right",
+    legend.title = element_text(color = ink_secondary),
+    axis.text.x = element_text(angle = 40, hjust = 1)
+  )
+```
+
+```{r}
+#| label: strongest-pairs
+#| include: false
+
+# The strongest pairs, for the sentence below.
+strongest_pairs <- correlation_data |>
+  arrange(desc(abs(correlation))) |>
+  head(4)
+```
+
+The strongest pairs are what I expected. Categories bought and distinct products are correlated at `r sprintf("%.2f", strongest_pairs$correlation[1])`, and total spending is at `r sprintf("%.2f", strongest_pairs$correlation[2])` with distinct products. Trips and spending are at `r sprintf("%.2f", pca_results$feature_correlations["frequency", "monetary"])` even after logging. So if I fed all of these into a model as they are, I would be counting basically the same thing (how much someone shops) four or five times. That is exactly the problem PCA is meant to handle, and it comes back later when I look at multicollinearity in the logistic model.
+
+
+# PCA {#sec-pca}
+
+The 12 features overlap a lot, as the correlation chart showed. PCA is a way of replacing them with new axes, called components, that are built from the originals and are completely uncorrelated with each other. The first component is the direction in the data with the most variation, the second is the next most, and so on. It does not know anything about good or bad customers. It just makes axes, and it is my job to look at what each one is made of and decide what it means.
+
+```{r}
+#| label: fig-variance
+#| fig-height: 4.6
+#| fig-alt: "Bar chart of the share of variance in each of the 12 principal components. The first five bars are highlighted. The first is 38 percent and the cumulative total reaches 81 percent at the fifth."
+
+# Variance explained by each component, with the running total written above each bar.
+variance_data <- pca_results$variance |>
+  mutate(component = factor(component, levels = component))
+
+ggplot(variance_data, aes(x = component, y = variance_share, fill = kept)) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(label = percent(cumulative_variance, accuracy = 1)),
+    vjust = -0.6, family = chart_font, color = ink_primary, size = 3.3
+  ) +
+  scale_fill_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                    guide = "none") +
+  scale_y_continuous(labels = percent, limits = c(0, 0.45), expand = c(0, 0)) +
+  labs(
+    title = "Five components hold 81% of the variance, and the first holds more than a third",
+    subtitle = "Bars are each component's own share. The number above is the running total",
+    x = NULL, y = NULL,
+    caption = paste0("PCA on the 12 standardized features, ", comma(nrow(customers)),
+                     " households. Highlighted bars are the components I kept.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.x = element_blank())
+```
+
+I kept the fewest components that reach at least 80% of the variance, which is `r pca_results$n_components` components and `r pct1(pca_results$variance$cumulative_variance[pca_results$n_components])`. I chose that rule before looking, and it mattered more than I expected. Spend trend barely shows up in the first three components and only gets its own component at PC4. If I had stopped at three, the clusters could never notice that someone's spending is fading, and that is one of the things I care most about for the budget.
+
+## What each component means
+
+```{r}
+#| label: fig-loadings
+#| fig-height: 6.2
+#| fig-alt: "Heatmap of loadings for five components across 12 features. PC1 is high on trips, spending, products, and categories. PC2 is high on store brand and discount share and low on home and health. PC4 is dominated by spend trend."
+
+# Loadings of the five kept components, with the value printed in every tile.
+wrap_name <- function(name) paste(strwrap(name, width = 14), collapse = "\n")
+component_labels <- sapply(pca_results$component_names, wrap_name)
+component_labels <- paste0(names(component_labels), "\n", component_labels)
+names(component_labels) <- names(pca_results$component_names)
+
+loading_data <- pca_results$loadings |>
+  pivot_longer(-feature, names_to = "component", values_to = "loading") |>
+  mutate(
+    feature = factor(feature_labels[feature], levels = rev(feature_labels)),
+    component = factor(component_labels[component], levels = component_labels)
+  )
+
+ggplot(loading_data, aes(x = component, y = feature, fill = loading)) +
+  geom_tile(color = page_background, linewidth = 1.5) +
+  geom_text(aes(label = sprintf("%.2f", loading)), family = chart_font,
+            color = ink_primary, size = 3.2) +
+  scale_fill_gradient2(low = diverging_low, mid = diverging_mid, high = diverging_high,
+                       midpoint = 0, limits = c(-1, 1), name = "Loading") +
+  labs(
+    title = "What the five components are made of",
+    subtitle = "PC1 is how much someone shops, PC2 is store brand and discounts,\nand PC4 is almost only spend trend",
+    x = NULL, y = NULL,
+    caption = paste("Each component is turned so a higher score means more of the",
+                    "thing it is named after.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major = element_blank(), legend.position = "right",
+        legend.title = element_text(color = ink_secondary))
+```
+
+```{r}
+#| label: component-checks
+#| include: false
+
+# The numbers the next paragraphs quote, so every claim has a printed value behind it.
+loadings_wide <- pca_results$loadings
+loading_of <- function(feature_name, component) {
+  loadings_wide[[component]][loadings_wide$feature == feature_name]
+}
+pc1_spend_correlation <- cor(customers$PC1, log1p(customers$monetary))
+pc4_trend_correlation <- cor(customers$PC4, customers$spend_trend)
+lapsed_pc1 <- mean(customers$PC1[customers$outcome == "lapsed"])
+returned_pc1 <- mean(customers$PC1[customers$outcome == "returned"])
+```
+
+**PC1 is engagement.** This answers the first question in the spec. Trips, total spend, distinct products, and categories bought all load between `r sprintf("%.2f", loading_of("frequency", "PC1"))` and `r sprintf("%.2f", max(loadings_wide$PC1))` on it, and days since the last trip loads at `r sprintf("%.2f", loading_of("recency", "PC1"))`. So a household scores high on PC1 when it shops often, spends a lot, buys a wide range of things, and was in recently. As a check, PC1 correlates `r sprintf("%.2f", pc1_spend_correlation)` with the log of total spend. The shares of store brand, discounts, and fresh food barely touch it, which is a nice sign that PC1 really is about how much and not what kind.
+
+**PC2 is store brand and discounts, against home and health.** Store-brand share and discount share both load at about `r sprintf("%.2f", loading_of("private_share", "PC2"))`, and home and health share loads at `r sprintf("%.2f", loading_of("home_health_share", "PC2"))`. A high score looks like a shopper who buys the cheaper version of food and uses discounts, while a low score leans toward drugstore and household items.
+
+**PC3 is small frequent trips.** Average basket loads at `r sprintf("%.2f", loading_of("avg_basket", "PC3"))` and fresh share at `r sprintf("%.2f", loading_of("fresh_share", "PC3"))`, against positive loadings on trips, home and health, and stores visited. High scores belong to people who make lots of small stops, and low scores to people who do fewer, bigger fresh-food shops. This is the one I'm least sure about naming, because it mixes a few things.
+
+**PC4 is spend trend.** Spend trend loads at `r sprintf("%.2f", loading_of("spend_trend", "PC4"))`, and the component correlates `r sprintf("%.2f", pc4_trend_correlation)` with the raw trend. Recency is in there too (`r sprintf("%.2f", loading_of("recency", "PC4"))`), so a low PC4 score means spending is falling and the last trip was a while ago.
+
+**PC5 is fresh food and many stores.** Fresh share loads at `r sprintf("%.2f", loading_of("fresh_share", "PC5"))` and stores visited at `r sprintf("%.2f", loading_of("store_count", "PC5"))`, with discount share going the other way (`r sprintf("%.2f", loading_of("discount_share", "PC5"))`). It is a smaller, subtler axis and I won't lean on it much.
+
+```{r}
+#| label: fig-pc-scatter
+#| fig-alt: "Scatter plot of households on the first two components. Lapsed households in terracotta sit mostly on the left, at low engagement."
+
+# Every household on PC1 and PC2. Returned households go first so lapsed ones are drawn on top.
+scatter_data <- customers |>
+  mutate(group = factor(if_else(outcome == "lapsed", "Lapsed", "Returned"),
+                        levels = c("Returned", "Lapsed"))) |>
+  arrange(group)
+
+ggplot(scatter_data, aes(x = PC1, y = PC2, color = group)) +
+  geom_point(aes(size = group, alpha = group)) +
+  scale_color_manual(values = outcome_colors) +
+  scale_size_manual(values = c(Returned = 1, Lapsed = 1.8), guide = "none") +
+  scale_alpha_manual(values = c(Returned = 0.35, Lapsed = 0.9), guide = "none") +
+  guides(color = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(
+    title = "Lapsed households sit on the low-engagement side",
+    subtitle = paste0("Every household on the first two components, ",
+                      "colored by whether it came back in Oct to Dec"),
+    x = "PC1 (engagement)", y = "PC2 (store brand and discounts)",
+    caption = paste0(comma(nrow(customers)), " households, ",
+                     sum(customers$retained == 0), " lapsed.")
+  ) +
+  theme_journey()
+```
+
+The lapsed households are not scattered at random. Their average PC1 score is `r sprintf("%.1f", lapsed_pc1)`, compared with `r sprintf("%.1f", returned_pc1)` for the households who came back, and on PC2 the two groups look the same. So the first axis already holds most of what separates the people who left, which is part of why a plain model does so well later.
+
+## Why the logs matter
+
+I did say I would show what the logs change. This is the same PCA with and without them. The PC1 loadings are almost the same, so at a glance the logs seem not to matter. The difference is who is driving the component.
+
+```{r}
+#| label: tbl-log-comparison
+
+# PC1 loadings with and without the logs, and how much of PC1 the top 1% of spenders drive.
+log_comparison <- pca_results$logged_vs_unlogged |>
+  transmute(
+    Feature = feature_labels[feature],
+    `With logs` = sprintf("%.2f", logged),
+    `Without logs` = sprintf("%.2f", unlogged)
+  )
+
+show_table(log_comparison, "PC1 loadings with and without the logs", align = c("l", "r", "r"))
+```
+
+```{r}
+#| label: tbl-top-share
+
+# How much of PC1 comes from the heaviest 1% of households.
+top_share_table <- pca_results$top_household_share |>
+  transmute(
+    Version = version,
+    `Variance held by PC1` = pct1(pc1_variance_share),
+    `Share of PC1 from the top 1% of spenders` = pct1(share_from_top_1_percent)
+  )
+
+show_table(top_share_table, "How much of PC1 comes from the heaviest 1% of households",
+           align = c("l", "r", "r"))
+```
+
+Without the logs, the top 1% of spenders account for `r pct1(pca_results$top_household_share$share_from_top_1_percent[2])` of PC1's spread, and with the logs it is `r pct1(pca_results$top_household_share$share_from_top_1_percent[1])`. That is about `r round(pca_results$top_household_share$share_from_top_1_percent[2] / pca_results$top_household_share$share_from_top_1_percent[1])` times as much from `r round(0.01 * nrow(customers))` households. PC1 itself also holds less of the variance without the logs (`r pct1(pca_results$top_household_share$pc1_variance_share[2])` instead of `r pct1(pca_results$top_household_share$pc1_variance_share[1])`). So the logs do not change what PC1 is, but they do keep a few very heavy households from deciding where it points.
+
+
+# k-means and choosing k {#sec-kmeans}
+
+k-means takes the households and cuts them into k groups, so that households inside a group are close together and groups are far apart. It will always hand back k groups, whether or not the data really has groups in it, and I keep that in the back of my mind through this whole section. I ran it on the `r pca_results$n_components` PCA scores I kept, not on the 12 raw features. Trips, spending, products, and categories all move together, so clustering on the raw features would basically count engagement four times, and the PCA scores turn that overlap into one axis.
+
+```{r}
+#| label: kmeans-values
+#| include: false
+
+# Values the prose below quotes, pulled out once so each one traces to a saved result.
+scoring <- kmeans_results$scoring
+chosen_k <- kmeans_results$chosen_k
+k_row <- function(k) scoring[scoring$k == k, ]
+chosen_clusters <- kmeans_results$cluster_profiles |> filter(k == chosen_k)
+split_k3 <- kmeans_results$k3_cluster_split_at_k4 |> filter(cluster_k3 == 2)
+```
+
+## The rule, written before the results
+
+If I just look at a bunch of plots and pick the one that looks best, I could justify almost any k afterward. So I wrote the rule down first, and the data got a chance to tell me no. Every k from 2 to 7 gets scored on five things, and I only keep the k values that pass all of the gates.
+
+```{r}
+#| label: tbl-rule
+
+# The gates written out in words, with the thresholds taken from the saved settings.
+gates <- kmeans_results$gates
+rule_table <- tibble(
+  Measure = c("Average silhouette width", "Smallest cluster", "Seed stability",
+              "Resample stability", "Single-start ARI"),
+  How = c("Silhouette of the reference fit, on the PCA distances",
+          "Smallest cluster size over all households",
+          paste("30 more fits with 25 starts each (seeds 2001 to 2030), adjusted Rand",
+                "index against the reference"),
+          paste("30 fits on random 80% subsets of households, adjusted Rand index",
+                "against the reference labels"),
+          "50 fits with one start each. Only reported, not a gate"),
+  Gate = c(paste0("Within ", gates$silhouette_tolerance,
+                  " of the best silhouette among k of 3 or more"),
+           paste0("At least ", pct0(gates$min_cluster_share)),
+           paste0("Worst ARI at least ", gates$min_seed_ari),
+           paste0("Median ARI at least ", gates$min_resample_ari),
+           "None")
+)
+
+show_table(rule_table, "The five measures every k is scored on", align = c("l", "l", "l"))
+```
+
+I set k = 2 aside before scoring anything. Silhouette likes it by a mile, but it is basically just engaged against not engaged (it matches the sign of PC1 for `r pct1(kmeans_results$k2_matches_pc1)` of households), and a budget with only two groups cannot protect, grow, and keep costs low at the same time. After the gates, there is a business test. Among the k values that pass, I profile each cluster on the original features and write one marketing action for each. I pick the k where every cluster gets its own action, and if more than one k does, the smaller one wins.
+
+I also want to be upfront about one change. I first wrote the stability test as 50 runs with one random start each. On my early prototype that failed k = 4. When each run used 25 starts, which is how k-means is really used, k = 4 came out the same on every seed. A single start getting stuck in a bad spot says something about the algorithm and not about whether the groups are real, so I changed the test before locking it. I changed a rule after seeing numbers, which is exactly what writing the rule first is supposed to prevent, so I'm saying it out loud. The single-start results are still in this section because they are a good lesson in why `nstart` exists.
+
+## What the scores say
+
+```{r}
+#| label: fig-choose-k
+#| fig-height: 4.6
+#| fig-alt: "Two panels. The within-cluster sum of squares falls smoothly as k goes from 2 to 7 with no sharp bend. The average silhouette width is highest at k equals 2 and drops after that. The chosen k of 4 is highlighted in both."
+
+# Two panels with their own y axes, so no chart ever has two scales on one axis.
+k_results <- scoring |>
+  transmute(
+    k,
+    `Within-cluster sum of squares (elbow)` = total_within_ss,
+    `Average silhouette width` = avg_silhouette
+  ) |>
+  pivot_longer(-k, names_to = "measure", values_to = "value")
+
+chosen_points <- filter(k_results, k == chosen_k)
+trap_point <- filter(k_results, k == 2, measure == "Average silhouette width")
+
+ggplot(k_results, aes(x = k, y = value)) +
+  geom_line(color = context_gray, linewidth = 0.9) +
+  geom_point(color = context_gray, size = 2.6) +
+  geom_point(data = chosen_points, color = series_colors[["terracotta"]], size = 4) +
+  geom_point(data = trap_point, color = series_colors[["slate"]], size = 4) +
+  geom_text(
+    data = trap_point, label = "the trap", color = series_colors[["slate"]],
+    family = chart_font, size = 3.4, hjust = -0.25, vjust = 0.5
+  ) +
+  geom_text(
+    data = chosen_points, label = "chosen", color = series_colors[["terracotta"]],
+    family = chart_font, size = 3.4, hjust = -0.3, vjust = 0.5
+  ) +
+  facet_wrap(~ measure, scales = "free_y") +
+  scale_y_continuous(expand = expansion(mult = c(0.08, 0.15))) +
+  scale_x_continuous(breaks = 2:7, expand = expansion(mult = c(0.08, 0.2))) +
+  labs(
+    title = "Silhouette votes for k = 2, and the elbow never really bends",
+    subtitle = "k-means on the 5 kept principal components, 25 random starts for each k",
+    x = "Number of clusters (k)", y = NULL,
+    caption = paste0("k = 2 matches the sign of PC1 (engagement) for ",
+                     pct0(kmeans_results$k2_matches_pc1), " of households.")
+  ) +
+  theme_journey()
+```
+
+The elbow method looks for the k where adding another cluster stops helping much. Here the within-cluster sum of squares just falls smoothly from `r n0(round(k_row(2)$total_within_ss))` at k = 2 down to `r n0(round(k_row(7)$total_within_ss))` at k = 7, so it never gives me a place to stop. Silhouette width measures how much closer a household is to its own cluster than to the next nearest one, and it is highest at k = 2 (`r sprintf("%.3f", k_row(2)$avg_silhouette)`) and then drops. I do not trust that peak, for the reason above, and in [the Curiosity section](#sec-curiosity) I test how much a silhouette score means at all.
+
+```{r}
+#| label: tbl-scoring
+
+# The full scoring table, with the reason any k was rejected written out.
+failed_gates <- function(row) {
+  reasons <- c(
+    if (!row$passes_silhouette) "silhouette",
+    if (!row$passes_size) "cluster size",
+    if (!row$passes_seed_stability) "seed stability",
+    if (!row$passes_resample_stability) "resample stability"
+  )
+  if (!row$eligible) return("Not eligible")
+  if (length(reasons) == 0) return("Passes every gate")
+  paste("No:", paste(reasons, collapse = ", "))
+}
+
+verdicts <- character(nrow(scoring))
+for (row in seq_len(nrow(scoring))) verdicts[row] <- failed_gates(scoring[row, ])
+
+scoring_table <- scoring |>
+  transmute(
+    k = as.character(k),
+    Silhouette = sprintf("%.3f", avg_silhouette),
+    `Smallest cluster` = pct1(smallest_share),
+    `Worst seed ARI` = sprintf("%.3f", seed_min_ari),
+    `Median resample ARI` = sprintf("%.3f", resample_median_ari),
+    `Median single-start ARI` = sprintf("%.3f", single_start_median_ari),
+    `ARI against raw features` = sprintf("%.3f", raw_check_ari),
+    Verdict = verdicts
+  )
+
+show_table(scoring_table, "Every k from 2 to 7 scored on the gates",
+           align = c("l", rep("r", 6), "l"))
+```
+
+k = 3, 4, and 5 pass every gate. k = 6 fails on silhouette and seed stability, and k = 7 fails on silhouette, cluster size, and both stability tests. The smallest cluster at k = 7 is `r pct1(k_row(7)$smallest_share)`, a hair under the 5% floor.
+
+```{r}
+#| label: fig-stability
+#| fig-height: 5
+#| fig-alt: "Dot plot of the adjusted Rand index against the reference fit, for 50 single-start fits at each k from 2 to 7. The dots spread widely for k of 4 to 6. A diamond for the worst of 30 fits with 25 starts sits near 1 for k up to 5."
+
+# Fifty single-start fits for each k, with the worst 25-start fit marked beside them.
+single_start_points <- scoring |>
+  select(k, single_start_ari) |>
+  unnest(single_start_ari) |>
+  mutate(is_chosen = k == chosen_k)
+
+ggplot(single_start_points, aes(x = factor(k), y = single_start_ari)) +
+  geom_jitter(aes(color = is_chosen), width = 0.18, height = 0, size = 1.6, alpha = 0.7) +
+  geom_point(
+    data = scoring, aes(y = seed_min_ari), shape = 18, size = 4.5,
+    color = series_colors[["slate"]]
+  ) +
+  scale_color_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                     guide = "none") +
+  scale_y_continuous(limits = c(0, 1.02), breaks = seq(0, 1, 0.25)) +
+  labs(
+    title = "One random start often gets stuck, and 25 starts fixes it",
+    subtitle = paste0("Adjusted Rand index against the reference fit. ",
+                      "1 is the same groups, 0 is chance"),
+    x = "Number of clusters (k)", y = NULL,
+    caption = paste0("Dots are single-start fits (50 per k). The chosen k is in terracotta. ",
+                     "The diamond is the worst of 30 fits with 25 starts.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.x = element_blank())
+```
+
+This is why `nstart` exists. With a single start, the median agreement with the reference fit at k = 4 was only `r sprintf("%.2f", k_row(4)$single_start_median_ari)`, so one run of k-means could easily hand me a different set of groups. With 25 starts, the worst of 30 more fits at k = 4 agreed with the reference at `r sprintf("%.3f", k_row(4)$seed_min_ari)`. On random 80% subsets of the households the groups held up too (median `r sprintf("%.2f", k_row(4)$resample_median_ari)`).
+
+```{r}
+#| label: fig-cluster-sizes
+#| fig-height: 5.4
+#| fig-alt: "Six small bar charts, one for each k from 2 to 7, showing the share of households in each cluster. A dashed line marks the 5 percent floor. One cluster at k equals 7 sits just under it."
+
+# Cluster sizes for every k. A cluster under the 5% floor is highlighted.
+size_data <- kmeans_results$cluster_sizes |>
+  mutate(under_floor = share < gates$min_cluster_share, panel = paste0("k = ", k))
+
+ggplot(size_data, aes(x = factor(cluster), y = share, fill = under_floor)) +
+  geom_col(width = 0.7) +
+  geom_hline(yintercept = gates$min_cluster_share, color = ink_muted, linetype = "solid",
+             linewidth = 0.4) +
+  facet_wrap(~ panel, scales = "free_x", nrow = 2) +
+  scale_fill_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                    guide = "none") +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.08))) +
+  labs(
+    title = "At k = 7 the smallest cluster slips just under the 5% floor",
+    subtitle = "Share of households in each cluster, numbered from lightest to heaviest shoppers",
+    x = "Cluster", y = NULL,
+    caption = "The line is the 5% floor from the rule."
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.x = element_blank())
+```
+
+## The business test
+
+That leaves k = 3, 4, and 5. The k = 3 solution has a problem. Its middle cluster has `r split_k3$households |> sum() |> n0()` households, and when I go to k = 4 it splits into two groups with the same kind of size and spending but opposite trends.
+
+```{r}
+#| label: tbl-k3-split
+
+# Where the middle k = 3 cluster goes when k becomes 4.
+k3_table <- split_k3 |>
+  filter(households > 100) |>
+  transmute(
+    `Cluster at k = 4` = cluster_k4,
+    Households = n0(households),
+    `Median spend` = dollar0(median_spend),
+    `Median spend trend` = sprintf("%+.2f", median_spend_trend)
+  )
+
+show_table(k3_table, "The middle k = 3 cluster, split by k = 4", align = c("l", "r", "r", "r"))
+```
+
+One half is growing (a median trend of `r sprintf("%+.2f", split_k3$median_spend_trend[split_k3$cluster_k4 == 3])`) and the other is fading (`r sprintf("%+.2f", split_k3$median_spend_trend[split_k3$cluster_k4 == 2])`). Inside the k = 3 cluster those cancel to about `r sprintf("%.2f", kmeans_results$cluster_profiles$median_spend_trend[kmeans_results$cluster_profiles$k == 3 & kmeans_results$cluster_profiles$cluster == 2])`, which hides two groups that need opposite actions. A growing household needs a nudge to spend more, and a fading one needs a reason to stay. So k = 3 fails the business test, and k = 4 passes with four different actions.
+
+```{r}
+#| label: tbl-clusters
+
+# The four clusters at the chosen k, profiled on the original features.
+cluster_table <- chosen_clusters |>
+  transmute(
+    Cluster = cluster,
+    Households = n0(households),
+    `Median trips` = round(median_trips),
+    `Median spend` = dollar0(median_spend),
+    `Median days since last trip` = round(median_recency),
+    `Spend trend` = sprintf("%+.2f", median_spend_trend),
+    `Return rate` = pct0(return_rate),
+    Action = c("Low-cost reminders", "Retention offers", "Growth nudges",
+               "Recognition, no discounts")
+  )
+
+show_table(cluster_table, "The four clusters at k = 4",
+           align = c("l", "r", "r", "r", "r", "r", "r", "l"))
+```
+
+I chose k = 4. The rule gave me this answer and I did not nudge it. The clusters are numbered from the lightest to the heaviest shoppers by median spend, so cluster 1 is `r n0(chosen_clusters$households[1])` households who barely shop (a median of `r chosen_clusters$median_trips[1]` trips in nine months), cluster 4 is `r n0(chosen_clusters$households[4])` heavy loyal households, and in the middle are the fading and the growing groups.
+
+```{r}
+#| label: fig-silhouette
+#| fig-height: 5
+#| fig-alt: "Silhouette width for every household at k equals 4, sorted within each of the four clusters. Households with a negative width, which sit closer to another cluster than their own, are highlighted."
+
+# Every household's silhouette width, sorted inside its cluster. Negative widths mean
+# the household is closer to another cluster than to its own.
+silhouette_data <- kmeans_results$household_silhouettes |>
+  mutate(cluster_label = paste0("Cluster ", cluster)) |>
+  arrange(cluster, desc(silhouette_width)) |>
+  group_by(cluster) |>
+  mutate(position = row_number()) |>
+  ungroup() |>
+  mutate(misfit = silhouette_width < 0)
+
+ggplot(silhouette_data, aes(x = position, y = silhouette_width, fill = misfit)) +
+  geom_col(width = 1) +
+  facet_wrap(~ cluster_label, nrow = 1, scales = "free_x") +
+  scale_fill_manual(values = c(`FALSE` = context_gray, `TRUE` = series_colors[["terracotta"]]),
+                    guide = "none") +
+  scale_x_continuous(expand = c(0, 0)) +
+  labs(
+    title = paste0(n0(sum(silhouette_data$misfit)),
+                   " households sit closer to a different cluster than their own"),
+    subtitle = paste0("Silhouette width of each household at k = 4. ",
+                      "Below zero means a better fit somewhere else"),
+    x = "Households, sorted within each cluster", y = NULL,
+    caption = paste0(comma(nrow(silhouette_data)), " households.")
+  ) +
+  theme_journey() +
+  theme(axis.text.x = element_blank(), panel.grid.major.x = element_blank())
+```
+
+The silhouette plot is honest about how fuzzy these groups are. About `r pct0(mean(silhouette_data$misfit))` of households have a negative width, which means they sit nearer to a different cluster than the one they were put in. Cluster 1 has the most of them (`r sum(silhouette_data$misfit & silhouette_data$cluster == 1)` of its `r sum(silhouette_data$cluster == 1)` households), which makes sense to me because the lightest shoppers shade gradually into the middle groups. The heavy loyal cluster has `r sum(silhouette_data$misfit & silhouette_data$cluster == 4)`.
+
+## Checking against the raw features
+
+As a check that PCA did not change the answer in some strange way, I ran the same k-means on the 12 standardized features and compared the two sets of groups with the adjusted Rand index. At k = 4 it is `r sprintf("%.3f", k_row(4)$raw_check_ari)`. Anything above 0.8 counts as the same groups to me, so PCA did not change the segmentation, it just made the groups easier to see and cheaper to compute.
+
+One more thing before moving on. Every k-means run hands back groups, and silhouette still gave k = 2 a good score on the first try. That makes me wonder how much a high silhouette really proves, and I wanted to test it on data that has no groups at all. That test is in [the Curiosity section](#sec-curiosity) and it changes how I describe these clusters. I think of them as useful ways to cut up a smooth range of customers, and not as four natural kinds of shopper.
+
+
+# From clusters to segments {#sec-segments}
+
+```{r}
+#| label: segment-values
+#| include: false
+
+# Values the prose and tables below quote.
+segment_profile <- segments$profile
+overlay <- segments$overlay
+profile_of <- function(segment_name, column) {
+  segment_profile[[column]][segment_profile$segment == segment_name]
+}
+spend_by_segment <- customers |>
+  group_by(segment) |>
+  summarise(total_spend = sum(monetary)) |>
+  mutate(share_of_spend = total_spend / sum(total_spend))
+```
+
+A cluster is a group of households that shop alike. That is not the same as a business segment, which is a group I can name, describe, and do something different for. So I turned the clusters into segments in two steps. First I laid each household's lapse risk from the logistic model on top of its cluster (more on that model in [section 7](#sec-logistic)). Then I split a cluster into a "steady" part and an "at risk" part only when both parts were big enough to get their own budget line, at least `r pct0(segments$min_part_share)` of all households each. I did not want to cut every cluster in half and end up with eight segments nobody could remember.
+
+The risk numbers are out-of-fold, which means each household was scored by a model that never saw it. A household is flagged as at risk when its chance of lapsing is at least `r sprintf("%.3f", segments$cutoff)`. That cutoff comes from the cost of a contact against the value of a saved household, and I explain it in the logistic section.
+
+```{r}
+#| label: tbl-overlay
+
+# How many steady and flagged households are in each cluster, and whether it splits.
+overlay_table <- overlay |>
+  transmute(
+    Cluster = cluster,
+    Households = n0(households),
+    Steady = n0(n_steady),
+    `At risk` = n0(n_at_risk),
+    `Lapse rate, at risk` = pct1(lapse_rate_among_at_risk),
+    `Lapse rate, steady` = pct1(lapse_rate_among_steady),
+    Splits = if_else(split, "Yes", "No")
+  )
+
+show_table(overlay_table, "Each cluster split into steady and at-risk households",
+           align = c("l", rep("r", 5), "l"))
+```
+
+Only one cluster splits. Cluster 2, the fading mid-value households, has `r n0(overlay$n_steady[overlay$cluster == 2])` steady and `r n0(overlay$n_at_risk[overlay$cluster == 2])` at risk, and the at-risk part lapsed `r pct0(overlay$lapse_rate_among_at_risk[overlay$cluster == 2])` of the time against `r pct1(overlay$lapse_rate_among_steady[overlay$cluster == 2])` for the steady part. In cluster 1, almost everyone is flagged (`r n0(overlay$n_at_risk[overlay$cluster == 1])` of `r n0(overlay$households[overlay$cluster == 1])`), so the cluster itself is the risk. In cluster 3, only `r overlay$n_at_risk[overlay$cluster == 3]` are flagged, which is under my floor of `r n0(ceiling(segments$min_part_share * nrow(customers)))`, and cluster 4 has `r overlay$n_at_risk[overlay$cluster == 4]`. That gives me `r length(segment_order)` segments.
+
+## Naming the segments
+
+I wrote the names after I built the profiles, never before. The profile below shows each segment's median on every feature, as a z-score. A z-score of 0 means the typical household overall, and +1 means one standard deviation above it.
+
+```{r}
+#| label: fig-segment-profile
+#| fig-height: 6.4
+#| fig-alt: "Heatmap of median z-scores for 12 features across five segments. Heavy loyal is high on trips, spending, products, and categories. Occasional shoppers are low on all of them and high on days since last trip. Fading at risk is low on spend trend."
+
+# Median z-score of each feature inside each segment, with the value in every tile.
+profile_data <- segments$profile_z |>
+  mutate(
+    segment = factor(segment, levels = segment_order),
+    feature = factor(feature_labels[feature], levels = rev(feature_labels))
+  )
+
+ggplot(profile_data, aes(x = segment, y = feature, fill = median_z)) +
+  geom_tile(color = page_background, linewidth = 1.5) +
+  geom_text(aes(label = sprintf("%.1f", round(median_z, 1) + 0)), family = chart_font,
+            color = ink_primary, size = 3.2) +
+  scale_fill_gradient2(low = diverging_low, mid = diverging_mid, high = diverging_high,
+                       midpoint = 0, limits = c(-2, 2), oob = squish, name = "Median\nz-score") +
+  scale_x_discrete(labels = label_wrap(12)) +
+  labs(
+    title = "Each segment has its own shape across the 12 features",
+    subtitle = "Median standardized value of each feature inside each segment",
+    x = NULL, y = NULL,
+    caption = paste0(comma(nrow(customers)),
+                     " households. Colors are capped at 2 standard deviations.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major = element_blank(), legend.position = "right",
+        legend.title = element_text(color = ink_secondary))
+```
+
+```{r}
+#| label: fig-segment-map
+#| fig-height: 6.6
+#| fig-alt: "Five small scatter plots of households on engagement and spend trend, one per segment. In each panel one segment is colored and all other households are gray."
+
+# One panel per segment: that segment in its own color, everyone else in gray.
+panel_sizes <- segment_profile$households[match(segment_order, segment_profile$segment)]
+map_points <- customers |>
+  select(segment, PC1, PC4) |>
+  add_count(segment, name = "size") |>
+  mutate(panel = factor(paste0(segment, " (", comma(size), ")"),
+                        levels = paste0(segment_order, " (", comma(panel_sizes), ")")))
+
+map_colors <- setNames(segment_colors, unique(levels(map_points$panel)))
+
+ggplot(map_points, aes(PC1, PC4)) +
+  geom_point(data = select(map_points, -panel), color = context_gray, size = 0.7, alpha = 0.5) +
+  geom_point(aes(color = panel), size = 0.9, alpha = 0.8) +
+  facet_wrap(~ panel, nrow = 2) +
+  scale_color_manual(values = map_colors, guide = "none") +
+  labs(
+    title = "The segments split along engagement and spend trend",
+    subtitle = "Each panel highlights one segment against all households",
+    x = "PC1 (engagement)", y = "PC4 (spend trend)",
+    caption = paste0(comma(nrow(customers)), " households. Segment sizes are in the panel titles.")
+  ) +
+  theme_journey()
+```
+
+```{r}
+#| label: fig-segment-return
+#| fig-height: 4.6
+#| fig-alt: "Bar chart of the share of households who returned in each of five segments, with a line for the overall rate. Occasional shoppers are lowest."
+
+# Return rate for each segment, in its own color, against the overall rate.
+return_data <- segment_profile |>
+  mutate(segment = factor(segment, levels = segment_order))
+
+ggplot(return_data, aes(x = segment, y = return_rate, fill = segment)) +
+  geom_col(width = 0.65) +
+  geom_hline(yintercept = overall_return_rate, color = ink_primary, linewidth = 0.5) +
+  geom_text(aes(label = percent(return_rate, accuracy = 1)), vjust = -0.6,
+            family = chart_font, color = ink_primary, size = 3.6) +
+  annotate("text", x = 0.55, y = overall_return_rate + 0.035,
+           label = paste0("all households ", percent(overall_return_rate, accuracy = 1)),
+           hjust = 0, family = chart_font, color = ink_primary, size = 3.2) +
+  scale_fill_manual(values = segment_colors, guide = "none") +
+  scale_x_discrete(labels = label_wrap(12)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.08), expand = c(0, 0)) +
+  labs(
+    title = "Occasional shoppers and fading at-risk households come back least",
+    subtitle = "Share of households in each segment who shopped again in Oct to Dec",
+    x = NULL, y = NULL,
+    caption = paste0(comma(nrow(customers)), " households.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.x = element_blank())
+```
+
+## The segment table
+
+This is the table the spec asks for, split in two so it stays readable. The first part is the numbers, and the second is the evidence behind each name, what I think each group needs, and what I propose to do.
+
+```{r}
+#| label: tbl-segments-numbers
+
+# The numbers for each segment, in the order the spec lists them.
+numbers_table <- segment_profile |>
+  left_join(segments$component_phrases, by = "segment") |>
+  mutate(segment = factor(segment, levels = segment_order)) |>
+  arrange(segment) |>
+  transmute(
+    Segment = as.character(segment),
+    Cluster = cluster,
+    Households = paste0(n0(households), " (", pct0(share_of_households), ")"),
+    `Median days since last trip` = round(median_recency),
+    `Median trips` = round(median_trips),
+    `Median spend` = dollar0(median_spend),
+    `Return rate` = pct0(return_rate),
+    `PCA description` = pca_description
+  )
+
+show_table(numbers_table, "The segments in numbers",
+           align = c("l", "r", "r", "r", "r", "r", "r", "l"))
+```
+
+```{r}
+#| label: tbl-segments-words
+
+# The evidence for each name is built from the numbers above, so it cannot drift from them.
+evidence <- sprintf(
+  paste("%s trips and %s of spending in nine months, last trip %s days ago,",
+        "spend trend %+.2f, %s came back."),
+  round(segment_profile$median_trips), dollar0(segment_profile$median_spend),
+  round(segment_profile$median_recency), round(segment_profile$median_spend_trend, 2) + 0,
+  pct0(segment_profile$return_rate)
+)
+
+needs_and_actions <- tribble(
+  ~segment,               ~needs,                                                             ~action,
+  "Occasional shoppers",  "A cheap, easy reason to come back. They barely shop here today.",  "Low-cost emails and a coupon. Nothing expensive.",
+  "Fading, still steady", "A reason to put more of the shopping back here. Store brand and discounts matter to them.", "A mailer and a store-brand coupon.",
+  "Fading, at risk",      "A real win-back. Spending is falling and the last trip was a while ago.", "Mailers, coupons, and emails before they are gone.",
+  "Growing mid value",    "Encouragement, and offers that widen what they buy.",              "Cross-sell coupons and a nudge toward more trips.",
+  "Heavy loyal",          "To feel recognized, and not to learn that discounts are the price of loyalty.", "Recognition for a few, quiet emails for the rest, no discounts."
+)
+
+words_table <- segment_profile |>
+  mutate(evidence = evidence) |>
+  left_join(needs_and_actions, by = "segment") |>
+  mutate(segment = factor(segment, levels = segment_order)) |>
+  arrange(segment) |>
+  transmute(Segment = as.character(segment), `Evidence for the name` = evidence,
+            `Likely needs` = needs, `Proposed action` = action)
+
+show_table(words_table, "The evidence, needs, and action for each segment",
+           align = c("l", "l", "l", "l"))
+```
+
+One honest note on demographics. Only some households have them, so if I described a segment by age or income it would really describe the loyal part of that segment. For that reason none of the segment descriptions lean on demographics.
+
+## Clusters against segments
+
+This is the third question in the spec, how my segments differ from the k-means clusters. The clusters are groups of households that shop alike. Cluster 2 is a good example of why that is not enough. Its `r n0(overlay$households[overlay$cluster == 2])` households all have mid-sized spending that is falling, but `r n0(overlay$n_steady[overlay$cluster == 2])` of them are still showing up regularly and `r n0(overlay$n_at_risk[overlay$cluster == 2])` are drifting off. The households look the same to k-means and not at all the same to the logistic model. So four clusters became `r length(segment_order)` segments, and the names and actions are mine, not the algorithm's.
+
+The most valuable segment is heavy loyal. It is `r pct0(segment_profile$share_of_households[segment_profile$segment == "Heavy loyal"])` of households and accounts for `r pct0(spend_by_segment$share_of_spend[spend_by_segment$segment == "Heavy loyal"])` of the spending. Which segment has the most growth opportunity depends on what I mean. The growing mid-value households (trend `r sprintf("%+.2f", profile_of("Growing mid value", "median_spend_trend"))`, `r pct0(profile_of("Growing mid value", "return_rate"))` return rate) are already on the way up and have room to grow. The fading at-risk households are where the most is slipping away, and that is where my budget puts the most money per customer. That is the fourth question in the spec, and I think the honest answer is that heavy loyal is the most valuable, growing mid value is the best bet for growth, and fading at risk is the one worth fighting for.
+
+## The segment that is not there
+
+The spec's example table has a "lapsed high-potential" group, meaning historically valuable customers who have gone quiet. I expected to find one, and I basically did not.
+
+```{r}
+#| label: tbl-high-value-risk
+
+# Flagged households and real lapses among the highest spenders.
+high_value_table <- segments$high_value_risk |>
+  transmute(
+    Group = group,
+    Households = n0(households),
+    `Flagged at risk` = flagged,
+    `Actually lapsed` = actual_lapses
+  )
+
+show_table(high_value_table, "Risk among the highest-spending households",
+           align = c("l", "r", "r", "r"))
+```
+
+Of the `r n0(segments$heavy_loyal_facts$households)` heavy loyal households only `r segments$heavy_loyal_facts$flagged` were flagged, and in the top tenth by spending nobody was. In the top half by spending, `r segments$high_value_risk$flagged[1]` households were flagged and `r segments$high_value_risk$actual_lapses[1]` actually lapsed. I think this is a real finding and not a mistake. Valuable customers here almost never leave in a three-month window.
+
+There is a caveat though, and I would rather say it than leave it out. Only `r segments$heavy_loyal_facts$actual_lapses` heavy shoppers actually lapsed, so the model barely had any examples of a valuable customer leaving. "Valuable customers don't look at risk" could partly mean "the model never learned what that looks like". With three months of holdout I can't tell those two apart, which is one more reason the budget keeps a test cell.
+
+
+# Logistic regression {#sec-logistic}
+
+The question the spec asks is this one: given what I know about a household at the end of September, how likely is it to make at least one purchase between October and December? The outcome is `retained`, which is 1 if the household came back and 0 if it did not. The model predicts returning, as the spec asks, but the business cares about the households who do not return. So in every table below I treat **lapsed** as the positive class, because "of the households who really left, how many did I catch" is the question a marketing team would ask.
+
+| Metric | What it means here |
+|---|---|
+| Recall (sensitivity) | Of the households who lapsed, the share I flagged |
+| Specificity | Of the households who returned, the share I left alone |
+| Precision | Of the households I flagged, the share who really lapsed |
+
+If "returned" were the positive class, sensitivity and specificity would swap names. I picked the version where the numbers mean what a marketer would expect.
+
+## How I check the model
+
+There are only `r total_lapses` lapses in the whole study, so I was careful about where my numbers come from. I split the households once into a training set (`r n0(logistic_results$train_households)` households, `r logistic_results$train_lapses` lapses) and a test set (`r n0(logistic_results$test_households)` households, `r logistic_results$test_lapses` lapses). Models are compared with 10-fold cross-validation repeated 5 times inside the training set, so each model gets 50 AUC values. The test set is used once, at the end, and every test number comes with a 95% interval from 2,000 bootstrap resamples. Test intervals are wide when only `r logistic_results$test_lapses` households lapsed, so I do not read much into small gaps.
+
+The budget needs a risk score for every household, and a model that scores the households it was trained on looks better than it is. So I also made out-of-fold predictions. I split all `r n0(nrow(customers))` households into 10 folds, and each household was scored by a model trained on the other nine. Those out-of-fold scores are the only ones the segments and the budget use. The features were standardized on all households before any split, which uses their spread and never looks at the outcome, so it does not leak the answer.
+
+## Five models, and the simplest one that holds up
+
+Part 6.3 asks whether PCA scores or cluster labels improve the model, and the only honest way to answer is to fit them side by side. I fit five models. M0 uses recency alone. M1 uses recency, frequency, and monetary (the classic RFM trio). M2 uses all 12 features. M3 uses the 5 PCA scores. M4 uses all 12 features plus the cluster.
+
+```{r}
+#| label: tbl-models
+
+# One row per model: cross-validated AUC, test AUC with its interval, Brier score, AIC.
+model_table <- compare |>
+  transmute(
+    Model = label,
+    Coefficients = coefficients,
+    `CV AUC` = sprintf("%.3f", cv_auc),
+    `CV SE` = sprintf("%.3f", cv_se),
+    `Test AUC` = sprintf("%.3f", test_auc),
+    `Test 95% interval` = sprintf("%.2f to %.2f", test_auc_low, test_auc_high),
+    `Test Brier` = sprintf("%.4f", test_brier),
+    AIC = sprintf("%.1f", aic)
+  )
+
+show_table(model_table, "The five models on cross-validation and on the held-out test set",
+           align = c("l", rep("r", 7)))
+```
+
+Here is the rule I wrote down before looking. Take the best mean CV AUC and subtract its standard error, which gives a line at `r sprintf("%.3f", logistic_results$one_se_line)`. Then pick the model with the fewest coefficients that is at or above the line. `r paste(compare$model[compare$cv_auc >= logistic_results$one_se_line], collapse = ", ")` all clear it, and `r chosen` has the fewest coefficients (`r pick(chosen, "coefficients")`), so **`r chosen` is the model**. The simplest model that is tied with the best wins, and here that is recency, frequency, and monetary.
+
+The ROC chart shows the same story on the test set. Recency alone (M0) is the only curve that sits visibly lower. The four bigger models trace nearly the same curve.
+
+```{r}
+#| label: fig-roc
+#| fig-height: 6
+#| fig-width: 6.4
+#| fig-alt: "ROC curves for five models on the test set. The chosen model is in color and sits slightly above the recency-only model. The other three models lie almost on top of it."
+
+# Test-set ROC curves. The chosen model is colored and the others are gray.
+roc_data <- logistic_results$roc_curves |>
+  mutate(
+    false_positive_rate = 1 - specificity,
+    is_chosen = model == chosen,
+    group_label = case_when(model == chosen ~ "chosen", model == "M0" ~ "M0", TRUE ~ "other")
+  )
+
+ggplot(roc_data, aes(false_positive_rate, sensitivity, group = model)) +
+  geom_abline(slope = 1, intercept = 0, color = context_gray, linewidth = 0.6) +
+  geom_step(data = filter(roc_data, !is_chosen), color = context_gray, linewidth = 0.7) +
+  geom_step(data = filter(roc_data, is_chosen), color = series_colors[["slate"]], linewidth = 1.2) +
+  annotate("text", x = 0.14, y = 0.46, hjust = 0, family = chart_font, size = 3.4,
+           color = series_colors[["slate"]],
+           label = paste0(chosen, " recency, frequency, monetary\nAUC ",
+                          sprintf("%.2f", pick(chosen, "test_auc")))) +
+  annotate("text", x = 0.46, y = 0.77, hjust = 0, family = chart_font, size = 3.4,
+           color = ink_secondary,
+           label = paste0("M0 recency only\nAUC ", sprintf("%.2f", pick("M0", "test_auc")))) +
+  annotate("text", x = 0.55, y = 0.40, hjust = 0, family = chart_font, size = 3.4,
+           color = ink_secondary, label = "diagonal = guessing") +
+  scale_x_continuous(labels = percent, limits = c(0, 1), expand = c(0, 0.01)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1), expand = c(0, 0.01)) +
+  labs(
+    title = "Three extra features barely move the curve",
+    subtitle = "Test-set ROC curves. Unlabeled gray curves are M2, M3, and M4",
+    x = "Returners flagged by mistake", y = "Lapses caught",
+    caption = paste0(logistic_results$test_households, " test households, ",
+                     logistic_results$test_lapses, " of them lapsed.")
+  ) +
+  theme_journey()
+```
+
+## Is there multicollinearity?
+
+Yes, and it is the reason the bigger model struggles. In M2, the variance inflation factors for monetary, frequency, average basket, distinct products, and categories are `r sprintf("%.0f", vif_of("M2", "monetary"))`, `r sprintf("%.0f", vif_of("M2", "frequency"))`, `r sprintf("%.0f", vif_of("M2", "avg_basket"))`, `r sprintf("%.0f", vif_of("M2", "product_diversity"))`, and `r sprintf("%.0f", vif_of("M2", "category_count"))`. Anything above 10 is a warning, and these are far above it. The cause is simple. Average basket is spend divided by trips, so once I log everything, spend, trips, and basket are almost an exact straight line of each other.
+
+The symptom to look for is a coefficient with the wrong sign. In M2 the coefficient on frequency is `r sprintf("%.2f", logistic_results$m2_frequency_coefficient)`, which says that more trips make a household less likely to return. That cannot be the real effect. It is the model dividing credit among features that say the same thing. In M1 the largest VIF is `r sprintf("%.1f", max_vif("M1"))`, and the PCA scores in M3 have a largest VIF of `r sprintf("%.2f", max_vif("M3"))`, because principal components are built to be uncorrelated. That is the cleanest demonstration I have of what PCA is for.
+
+So the answer to Part 6.3 is that neither PCA scores nor clusters help. M3 (PCA) has a CV AUC of `r sprintf("%.3f", pick("M3", "cv_auc"))` against `r sprintf("%.3f", pick("M1", "cv_auc"))` for M1, which is a tie. M4 (adding the cluster) is `r sprintf("%.3f", pick("M4", "cv_auc"))`, which is a hair worse. There is a reason to expect that. The clusters were built from features that include recency, so a cluster label partly carries recency, and putting it in the model is partly circular. It would be a mistake to read a gain from M4 as the clusters adding information.
+
+```{r}
+#| label: fig-odds-ratios
+#| fig-height: 3.6
+#| fig-alt: "Dot and whisker chart of odds ratios for recency, frequency, and monetary on a log scale. Only recency is clearly below 1."
+
+# Odds ratios of returning for the chosen model, per standard deviation of each feature.
+odds_data <- logistic_results$odds_ratios |>
+  mutate(
+    label = factor(feature_labels[term], levels = rev(feature_labels[term])),
+    clear = high < 1 | low > 1
+  )
+
+ggplot(odds_data, aes(odds_ratio, label, color = clear)) +
+  geom_vline(xintercept = 1, color = ink_secondary, linewidth = 0.5) +
+  geom_errorbarh(aes(xmin = low, xmax = high), height = 0.15, linewidth = 0.9) +
+  geom_point(size = 3.2) +
+  geom_text(aes(label = sprintf("%.2f", odds_ratio)), vjust = -1.2,
+            family = chart_font, size = 3.4, show.legend = FALSE) +
+  scale_color_manual(values = c(`TRUE` = series_colors[["terracotta"]],
+                                `FALSE` = series_colors[["slate"]]), guide = "none") +
+  scale_x_log10(breaks = c(0.25, 0.5, 1, 2), labels = c("0.25", "0.5", "1", "2")) +
+  labs(
+    title = "Only recency has a clear effect once the three are together",
+    subtitle = paste0("Odds ratio of returning for one standard deviation more of each feature in ",
+                      chosen),
+    x = "Odds ratio, log scale (1 means no effect)", y = NULL,
+    caption = "Whiskers are 95% intervals. Features are logged and standardized."
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+## What the model actually learned
+
+This chart is the one I think about most. One standard deviation more of recency (a household that has been gone longer) cuts the odds of returning to about `r sprintf("%.2f", odds_data$odds_ratio[odds_data$term == "recency"])` of what they were, with an interval of `r sprintf("%.2f", odds_data$low[odds_data$term == "recency"])` to `r sprintf("%.2f", odds_data$high[odds_data$term == "recency"])`. Frequency and monetary point the other way (more trips and more spending, a better chance of returning) but their intervals include 1, so I cannot say they matter once recency is in. That matches the numbers above. Recency alone has a test AUC of `r sprintf("%.2f", pick("M0", "test_auc"))` and the trio has `r sprintf("%.2f", pick(chosen, "test_auc"))`.
+
+This is useful but not surprising. The model mostly says that a household that has already stopped coming is the one that stays gone. That is not leakage, because every feature is measured before October 1 and the outcome is after it. But it does mean the model finds who has already drifted, and not who is about to start drifting. I would not claim more than that.
+
+```{r}
+#| label: fig-calibration
+#| fig-height: 6
+#| fig-width: 6
+#| fig-alt: "Points of observed lapse rate against predicted lapse rate for ten groups of households. The points lie along the diagonal, with the highest-risk group at about 34%."
+
+# Households sorted into ten equal groups by predicted risk, and what happened in each.
+calibration <- logistic_results$calibration
+
+ggplot(calibration, aes(mean_predicted, observed_lapse_rate)) +
+  geom_abline(slope = 1, intercept = 0, color = context_gray, linewidth = 0.6) +
+  geom_point(size = 3.2, color = series_colors[["slate"]]) +
+  geom_text(data = filter(calibration, decile == 10),
+            aes(label = "top 10% by risk"), hjust = 1.1, vjust = 1.8,
+            family = chart_font, size = 3.4, color = ink_secondary) +
+  scale_x_continuous(labels = percent, limits = c(0, 0.4), expand = c(0, 0.01)) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.4), expand = c(0, 0.01)) +
+  labs(
+    title = "When the model says 10%, about 10% lapse",
+    subtitle = "Out-of-fold predicted and observed lapse rate, ten risk groups",
+    x = "Average predicted chance of lapsing", y = "Share who actually lapsed",
+    caption = "Each point is about 244 households. The diagonal is a perfectly calibrated model."
+  ) +
+  theme_journey()
+```
+
+The calibration chart says the probabilities are honest. The riskiest tenth of households were predicted to lapse `r pct0(calibration$mean_predicted[10])` of the time and `r pct0(calibration$observed_lapse_rate[10])` did. That matters for the budget, because I use these probabilities directly as dollars of expected loss.
+
+## Choosing the probability cutoff
+
+The usual cutoff of 0.5 is the wrong one here. It means "only flag a household that is more likely to leave than stay", and when `r pct0(overall_return_rate)` of households stay, that almost never happens. At 0.5 the model flags `r cutoff_of("fixed")$flagged[cutoff_of("fixed")$cutoff == 0.5]` households and catches `r cutoff_of("fixed")$lapses_caught[cutoff_of("fixed")$cutoff == 0.5]` of the `r total_lapses` lapses, which is `r pct0(cutoff_of("fixed")$recall[cutoff_of("fixed")$cutoff == 0.5])`.
+
+So I set the cutoff by cost. A contact is worth making when its expected payoff is at least its cost. A contact costs `r dollar2(contact_cost)`. If a household lapses, the margin I lose is `r pct0(margin)` of its yearly spending, and the median household spends `r dollar0(logistic_results$median_annual_value)` a year. Outreach saves `r pct0(save_rate)` of would-be lapsers. Multiplying those three together, a household that might lapse is worth `r dollar2(logistic_results$missed_lapse_cost)` in expected saved margin if I contact it and it was going to leave. The break-even risk is the contact cost divided by the contact cost plus that figure, which is **`r sprintf("%.3f", logistic_results$cost_cutoff)`**. Any household with a chance of lapsing above about `r pct0(logistic_results$cost_cutoff)` is worth a contact.
+
+I also found the cutoff that statistics alone would pick, the one that maximizes recall plus specificity (Youden's J). It lands at `r sprintf("%.3f", logistic_results$youden_cutoff)`. Two very different ways of thinking about the problem agree to within half a percentage point, which is why I trust 0.05 more than if only one of them said so.
+
+```{r}
+#| label: fig-cutoff
+#| fig-height: 5.4
+#| fig-alt: "Lines of recall, specificity, and precision as the cutoff rises from 0 to 0.6. Recall falls steadily, specificity rises, and precision stays low. Vertical lines mark the capacity cutoff, the cost cutoff, and 0.5."
+
+# Recall, specificity, and precision across every cutoff, with the four cutoffs marked.
+cutoff_long <- logistic_results$cutoff_curve |>
+  select(cutoff, Recall = recall, Specificity = specificity, Precision = precision) |>
+  pivot_longer(-cutoff, names_to = "measure", values_to = "value")
+
+measure_colors <- c(Recall = series_colors[["terracotta"]], Specificity = series_colors[["slate"]],
+                    Precision = series_colors[["ochre"]])
+# Each line is labeled where it has room, above or below the line.
+line_labels <- cutoff_long |>
+  filter((measure == "Specificity" & cutoff == 0.40) | (measure == "Precision" & cutoff == 0.40) |
+           (measure == "Recall" & cutoff == 0.40)) |>
+  mutate(label_offset = c(Specificity = -0.06, Precision = 0.07, Recall = -0.06)[measure])
+marked <- c(budget_results$capacity_cutoff, logistic_results$cost_cutoff, 0.5)
+
+ggplot(cutoff_long, aes(cutoff, value, color = measure)) +
+  geom_segment(data = tibble(marked = marked), aes(x = marked, xend = marked, y = 0, yend = 1),
+               inherit.aes = FALSE, color = context_gray, linewidth = 0.6) +
+  geom_line(linewidth = 1.1) +
+  geom_text(data = line_labels, aes(label = measure, y = value + label_offset), hjust = 0.5,
+            family = chart_font, size = 3.6, show.legend = FALSE) +
+  annotate("text", x = budget_results$capacity_cutoff, y = 1.11, hjust = 0, family = chart_font,
+           size = 3.2, color = ink_secondary,
+           label = paste0(" budget capacity ", sprintf("%.3f", budget_results$capacity_cutoff))) +
+  annotate("text", x = logistic_results$cost_cutoff, y = 1.04, hjust = 0, family = chart_font,
+           size = 3.2, color = ink_primary, fontface = "bold",
+           label = paste0(" cost ", sprintf("%.2f", logistic_results$cost_cutoff),
+                          " and Youden ", sprintf("%.3f", logistic_results$youden_cutoff))) +
+  annotate("text", x = 0.5, y = 1.04, hjust = 0, family = chart_font, size = 3.2,
+           color = ink_secondary, label = " 0.5") +
+  scale_color_manual(values = measure_colors, guide = "none") +
+  scale_x_continuous(limits = c(0, 0.62), expand = c(0, 0)) +
+  scale_y_continuous(labels = percent, limits = c(0, 1.15), breaks = seq(0, 1, 0.25),
+                     expand = c(0, 0)) +
+  labs(
+    title = "A low cutoff catches most lapses, at the cost of many wasted contacts",
+    subtitle = "Out-of-fold results for the chosen model at every cutoff",
+    x = "Flag a household when its chance of lapsing is at least", y = NULL,
+    caption = paste0(n0(nrow(customers)), " households, ", total_lapses, " of them lapsed.")
+  ) +
+  theme_journey()
+```
+
+## What the model gets right and wrong at that cutoff
+
+The table puts the cost cutoff next to the others. Every row is out-of-fold, for the chosen model.
+
+```{r}
+#| label: tbl-cutoffs
+
+# The chosen model at each cutoff, with the cost cutoff and Youden's J named.
+cutoff_names <- c(fixed = "", cost = " (cost)", youden = " (Youden)")
+cutoff_rows <- logistic_results$cutoff_table |>
+  filter(model == chosen) |>
+  transmute(
+    Cutoff = paste0(sprintf("%.3f", cutoff), cutoff_names[kind]),
+    `Households flagged` = n0(flagged),
+    `Lapses caught` = paste0(lapses_caught, " of ", total_lapses),
+    Recall = pct0(recall),
+    Specificity = pct0(specificity),
+    Precision = pct0(precision)
+  )
+
+show_table(cutoff_rows, "The chosen model at six cutoffs, out-of-fold",
+           align = c("l", rep("r", 5)))
+```
+
+At the cost cutoff the model flags `r cutoff_of("cost")$flagged` households and catches `r cutoff_of("cost")$lapses_caught` of the `r total_lapses` lapses, a recall of `r pct0(cutoff_of("cost")$recall)`. The price is precision. Only `r pct0(cutoff_of("cost")$precision)` of the flagged households really lapse, so about four in five contacts go to a household who would have come back anyway. I think that is the right trade here, because a contact is cheap and a lapse is not. But it is a trade, and I would not describe the model as precise.
+
+```{r}
+#| label: fig-confusion
+#| fig-height: 4.2
+#| fig-width: 6.2
+#| fig-alt: "Two by two grid of counts. Of the lapsed households, 116 were flagged and 24 were missed. Of the returned households, 506 were flagged and 1797 were left alone."
+
+# The out-of-fold confusion matrix, with the missed lapses in the accent color.
+confusion_data <- logistic_results$confusion_oof |>
+  mutate(
+    truth = factor(truth, levels = c("Returned", "Lapsed")),
+    prediction = factor(prediction, levels = c("Not flagged", "Flagged")),
+    missed = truth == "Lapsed" & prediction == "Not flagged",
+    row_share = households / sum(households[truth == first(truth)]),
+    .by = truth
+  )
+
+ggplot(confusion_data, aes(prediction, truth, fill = missed)) +
+  geom_tile(color = page_background, linewidth = 2) +
+  geom_text(aes(label = paste0(n0(households), "\n", pct0(row_share), " of ",
+                               tolower(truth))),
+            family = chart_font, size = 4, color = ink_primary, lineheight = 1.1) +
+  scale_fill_manual(values = c(`TRUE` = series_colors[["terracotta"]], `FALSE` = "#E8E2D6"),
+                    guide = "none") +
+  labs(
+    title = "Most lapses are caught, at the price of many false alarms",
+    subtitle = paste0("Out-of-fold results at the ", sprintf("%.2f", logistic_results$cost_cutoff),
+                      " cutoff"),
+    x = NULL, y = NULL,
+    caption = "Shaded tile: lapsed households the model did not flag."
+  ) +
+  theme_journey() +
+  theme(panel.grid.major = element_blank())
+```
+
+I checked the same thing once on the test set, where it matters most that I have not been tuning against it. At the same cutoff the model flagged `r test_metric(4)$value` of the `r logistic_results$test_households` test households (95% interval `r test_metric(4)$low` to `r test_metric(4)$high`). It caught `r pct0(test_metric(1)$value)` of the lapses (interval `r pct0(test_metric(1)$low)` to `r pct0(test_metric(1)$high)`), left `r pct0(test_metric(2)$value)` of the returners alone, and had a precision of `r pct0(test_metric(3)$value)` (interval `r pct0(test_metric(3)$low)` to `r pct0(test_metric(3)$high)`). With only `r logistic_results$test_lapses` lapses in the test set those intervals are wide, but they agree with the out-of-fold numbers.
+
+## Does it work in every segment?
+
+The spec warns that a model can have a good overall AUC and still do badly in a smaller group, so I checked. This is the out-of-fold AUC inside each segment, with a bootstrap interval.
+
+```{r}
+#| label: fig-segment-auc
+#| fig-height: 4.4
+#| fig-alt: "Dot and whisker chart of AUC inside each of five segments, with a vertical line at the overall AUC of 0.88. Every segment is below the line. Two segments with six lapses each have very wide intervals."
+
+# AUC inside each segment against the overall AUC. Segments below it are accented.
+auc_data <- segment_auc |>
+  mutate(
+    label = paste0(segment, "\n", lapses, " lapses"),
+    below = auc < segments$overall_oof_auc
+  ) |>
+  arrange(desc(row_number())) |>
+  mutate(label = factor(label, levels = label))
+
+ggplot(auc_data, aes(auc, label, color = below)) +
+  geom_vline(xintercept = segments$overall_oof_auc, color = ink_secondary, linewidth = 0.6) +
+  geom_errorbarh(aes(xmin = auc_low, xmax = auc_high), height = 0.18, linewidth = 0.9) +
+  geom_point(size = 3.2) +
+  annotate("text", x = segments$overall_oof_auc - 0.008, y = 5.55, hjust = 1, family = chart_font,
+           size = 3.3, color = ink_secondary,
+           label = paste0("overall ", sprintf("%.2f", segments$overall_oof_auc))) +
+  scale_color_manual(values = c(`TRUE` = series_colors[["terracotta"]],
+                                `FALSE` = series_colors[["slate"]]), guide = "none") +
+  scale_x_continuous(limits = c(0.2, 1), breaks = seq(0.2, 1, 0.2)) +
+  coord_cartesian(ylim = c(0.6, 5.7)) +
+  labs(
+    title = "Inside any one segment, the model is much weaker than overall",
+    subtitle = "Out-of-fold AUC with a 95% bootstrap interval, one row per segment",
+    x = "AUC (0.5 is guessing)", y = NULL,
+    caption = paste0("Two segments have only ", min(segment_auc$lapses),
+                     " lapses each, so their intervals are too wide to judge.")
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+I did not expect this much of a drop. The overall AUC is `r sprintf("%.2f", segments$overall_oof_auc)`, and inside a segment it falls to between `r sprintf("%.2f", min(segment_auc$auc))` and `r sprintf("%.2f", max(segment_auc$auc))`. I think the reason is that much of the overall score comes from telling segments apart. Occasional shoppers lapse a lot and heavy loyal households almost never do, and the model learns that. Inside one segment the households look more alike, so there is less to separate. The best case is occasional shoppers (`r sprintf("%.2f", segment_auc$auc[segment_auc$segment == "Occasional shoppers"])`, interval `r sprintf("%.2f", segment_auc$auc_low[segment_auc$segment == "Occasional shoppers"])` to `r sprintf("%.2f", segment_auc$auc_high[segment_auc$segment == "Occasional shoppers"])`), which also has the most lapses to learn from. Two segments, fading still steady and heavy loyal, have only `r segment_auc$lapses[segment_auc$segment == "Heavy loyal"]` lapses each, so their intervals run from about `r sprintf("%.2f", min(segment_auc$auc_low))` to about `r sprintf("%.2f", max(segment_auc$auc_high[segment_auc$lapses == min(segment_auc$lapses)]))` and tell me nothing.
+
+This changes how I think about the model. It is good at the first job, sorting households into high and low risk groups, and that is what the budget needs. It is not good at picking out the next household to leave within a group. The budget therefore leans on the segments for the big decisions and on individual risk only to decide who in a segment gets contacted first.
+
+
+# Curiosity {#sec-curiosity}
+
+::: {.section-subtitle}
+Five questions I wanted answered once the assignment was done
+:::
+
+```{r}
+#| label: curiosity-values
+#| include: false
+
+# Values the Curiosity prose quotes, each pulled from a saved result.
+silhouette_check <- curiosity_silhouette$scores
+silhouette_of <- function(data_name, k_value) {
+  silhouette_check$silhouette[silhouette_check$data == data_name & silhouette_check$k == k_value]
+}
+within_of <- function(data_name, k_value) {
+  silhouette_check$within_ss[silhouette_check$data == data_name & silhouette_check$k == k_value]
+}
+null_band <- curiosity_silhouette$null_band
+campaign_overall <- curiosity_campaigns$overall
+campaign_deciles <- curiosity_campaigns$deciles
+wasted <- curiosity_wasted$summary
+wasted_of <- function(plan_name, column) wasted[[column]][wasted$plan == plan_name]
+optimizer_runs <- curiosity_optimizer$runs
+optimizer_share <- function(plan_name, segment_name) {
+  optimizer_runs$share[optimizer_runs$plan == plan_name & optimizer_runs$segment == segment_name]
+}
+```
+
+The required parts of this report answer what the assignment asks. This part is where I followed the things that made me curious along the way, because I learn the most when I get to ask my own questions. Each one has the question, what I expected, what happened, and what I took away. They run from the questions about methods to the questions about money, so each one sets up the next.
+
+## C8. Are the clusters real?
+
+**The question.** If k-means will always hand me clusters, how do I know the groups I found are real and not just k-means cutting up a smooth cloud of customers?
+
+**What I expected.** Silhouette picked k = 2 by a wide margin, and I already knew that split was basically engaged against not engaged. That made me wonder what silhouette would say about data with no groups in it at all. I expected the shuffled data to score much worse, maybe near zero, since there is nothing to find.
+
+To test it, I took the 5 PCA scores and shuffled each column on its own. Every component keeps its exact spread, but any real grouping between them is gone. Then I ran the same k-means on the real scores and the shuffled ones. I repeated the shuffle 20 times to see how much a null result moves around.
+
+```{r}
+#| label: fig-null-silhouette
+#| fig-height: 5
+#| fig-alt: "Two panels of lines for k from 2 to 7. In the silhouette panel the real data is only slightly above the shuffled data at every k. In the spread panel the two lines are almost on top of each other."
+
+# Real and shuffled k-means results side by side, with the 20-shuffle band in gray.
+null_long <- bind_rows(
+  null_band |> transmute(k, low = silhouette_low, high = silhouette_high,
+                         measure = "Average silhouette (higher is tighter)"),
+  null_band |> transmute(k, low = within_ss_low, high = within_ss_high,
+                         measure = "Within-cluster spread (lower is tighter)")
+)
+curve_data <- silhouette_check |>
+  pivot_longer(c(silhouette, within_ss), names_to = "measure", values_to = "value") |>
+  mutate(measure = if_else(measure == "silhouette", "Average silhouette (higher is tighter)",
+                           "Within-cluster spread (lower is tighter)"))
+label_data <- curve_data |>
+  filter(k == 4, startsWith(measure, "Average")) |>
+  mutate(offset = if_else(data == "Real", 1, -1))
+
+ggplot(curve_data, aes(k, value)) +
+  geom_ribbon(data = null_long, aes(x = k, ymin = low, ymax = high), inherit.aes = FALSE,
+              fill = context_gray, alpha = 0.5) +
+  geom_line(aes(color = data), linewidth = 1.1) +
+  geom_point(aes(color = data), size = 2.2) +
+  geom_text(data = label_data,
+            aes(label = data, color = data, vjust = if_else(offset > 0, -1.6, 2.8)),
+            family = chart_font, size = 3.6, show.legend = FALSE) +
+  facet_wrap(~ measure, scales = "free_y", ncol = 2) +
+  scale_color_manual(values = c(Real = series_colors[["terracotta"]], Shuffled = ink_secondary),
+                     guide = "none") +
+  scale_x_continuous(breaks = 2:7) +
+  labs(
+    title = "Shuffled data with no groups scores almost as well as the real data",
+    subtitle = "Same k-means on the real PCA scores (terracotta) and on shuffled scores (dark)",
+    x = "Number of clusters, k", y = NULL,
+    caption = "Gray band is the range over 20 different shuffles."
+  ) +
+  theme_journey()
+```
+
+**What happened.** The shuffled data, which has no groups, still gets a silhouette of `r sprintf("%.2f", silhouette_of("Shuffled", 2))` at k = 2. The real data gets `r sprintf("%.2f", silhouette_of("Real", 2))`. At k = 4 it is `r sprintf("%.2f", silhouette_of("Real", 4))` against `r sprintf("%.2f", silhouette_of("Shuffled", 4))`, and the 20 shuffles range from `r sprintf("%.2f", null_band$silhouette_low[null_band$k == 4])` to `r sprintf("%.2f", null_band$silhouette_high[null_band$k == 4])`. So the real data does better than the shuffled data at k = 4, outside the whole band, but not by a lot. At k = 6 and k = 7 the real data is inside the band, which means silhouette has nothing to say there. The within-cluster spread tells the same story. At k = 4 it is `r n0(round(within_of("Real", 4)))` for the real data and `r n0(round(within_of("Shuffled", 4)))` for the shuffled one.
+
+**What I took away.** These segments are not four natural kinds of customer. They are a useful way of cutting up a continuous range of customers. That does not make them useless, since a business needs a few groups it can act on, and section 5 already showed they are stable. But it changes how I describe them. They are groups that are useful, and not types that exist. A high silhouette alone would have fooled me.
+
+## C7. Does a fancier model win?
+
+**The question.** Does a random forest or gradient boosting beat a plain logistic regression here, or even just sorting households by how long it has been since their last trip?
+
+**What I expected.** I keep noticing that basic models do well, and I wanted to test that and not just assume it. With only `r curiosity_models$total_lapses` lapses I expected the complex models to have a hard time, but I wanted to see by how much.
+
+I used the same split, the same 50 cross-validation folds, and the same test set as the main model. The five contenders were the recency rule (no model, just rank by days since the last trip), logistic regression on recency, frequency, and monetary (M1), logistic regression on all 12 features (M2), a random forest with 500 trees, and gradient boosting with 200 rounds. The two tree models got no tuning, on purpose. With about `r logistic_results$train_lapses` lapses in training, tuning would mostly fit noise.
+
+```{r}
+#| label: tbl-contenders
+
+# The five contenders on cross-validation, the test set, and the riskiest 10% of households.
+contender_rows <- contender_table |>
+  transmute(
+    Contender = as.character(contender),
+    `CV AUC` = sprintf("%.3f", cv_auc),
+    `CV SE` = sprintf("%.3f", cv_se),
+    `Test AUC` = sprintf("%.3f", test_auc),
+    `Test 95% interval` = sprintf("%.2f to %.2f", test_low, test_high),
+    `Test Brier` = if_else(is.na(brier), "none", sprintf("%.4f", brier)),
+    `Lapses in the riskiest 10%` = paste0(lapses_caught, " of ",
+                                          curiosity_models$total_lapses)
+  )
+
+show_table(contender_rows, "Simple and complex models on the same folds and the same test set",
+           align = c("l", rep("r", 6)))
+```
+
+```{r}
+#| label: fig-contenders
+#| fig-height: 3.8
+#| fig-alt: "Dot and whisker chart of test AUC for five contenders. All five intervals overlap heavily. The chosen logistic model on recency, frequency, and monetary is highlighted."
+
+# Test AUC with its interval for each contender. The chosen model is in color.
+contender_plot <- contender_table |>
+  mutate(
+    label = factor(contender, levels = rev(levels(contender))),
+    is_chosen = contender == "Logistic RFM"
+  )
+
+ggplot(contender_plot, aes(test_auc, label, color = is_chosen)) +
+  geom_errorbarh(aes(xmin = test_low, xmax = test_high), height = 0.18, linewidth = 0.9) +
+  geom_point(size = 3.2) +
+  scale_color_manual(values = c(`TRUE` = series_colors[["terracotta"]], `FALSE` = ink_secondary),
+                     guide = "none") +
+  scale_x_continuous(limits = c(0.7, 1), breaks = seq(0.7, 1, 0.1)) +
+  labs(
+    title = "Nothing clearly beats the simple model on the test set",
+    subtitle = "Test AUC with a 95% bootstrap interval, 35 lapses in the test set",
+    x = "Test AUC", y = NULL,
+    caption = "The recency rule has no fitted model. Its score is days since the last trip."
+  ) +
+  theme_journey() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+**What happened.** The test AUCs all sit between `r sprintf("%.2f", min(contender_table$test_auc))` and `r sprintf("%.2f", max(contender_table$test_auc))`, and their intervals overlap almost completely, so the test set cannot tell them apart. Cross-validation can, a little. The logistic models score `r sprintf("%.3f", contender_of("Logistic RFM", "cv_auc"))` and `r sprintf("%.3f", contender_of("Logistic, all 12", "cv_auc"))`, and the forest and boosting score `r sprintf("%.3f", contender_of("Random forest", "cv_auc"))` and `r sprintf("%.3f", contender_of("Gradient boosting", "cv_auc"))`, which is about three standard errors lower. The most business-like number is the last column. If I contact only the riskiest tenth of households, which is `r curiosity_models$top_count` of them, both logistic models catch `r contender_of("Logistic RFM", "lapses_caught")` lapses. The forest catches `r contender_of("Random forest", "lapses_caught")` and boosting catches `r contender_of("Gradient boosting", "lapses_caught")`. The recency rule, with no model at all, catches `r contender_of("Recency rule", "lapses_caught")`.
+
+The trees are also a little too sure of themselves at the top. In the riskiest tenth, boosting predicted a lapse rate of `r pct0(curiosity_models$calibration$mean_predicted[curiosity_models$calibration$contender == "Gradient boosting" & curiosity_models$calibration$decile == 10])` and `r pct0(curiosity_models$calibration$observed_lapse_rate[curiosity_models$calibration$contender == "Gradient boosting" & curiosity_models$calibration$decile == 10])` really lapsed. Logistic RFM predicted `r pct0(curiosity_models$calibration$mean_predicted[curiosity_models$calibration$contender == "Logistic RFM" & curiosity_models$calibration$decile == 10])` and `r pct0(curiosity_models$calibration$observed_lapse_rate[curiosity_models$calibration$contender == "Logistic RFM" & curiosity_models$calibration$decile == 10])` really did.
+
+**What I took away.** With this few lapses, and with this much signal in recency, the simple model is about as good as it gets. Sorting households by days since their last trip catches as many lapses in the top tenth as any model. I should say what I did not do. I did not tune the trees, and a tuned forest might do a bit better. But a model I can explain to a marketing team in one sentence is worth a lot when the complicated one does not clearly win.
+
+## C2. Is targeting proof that campaigns work?
+
+**The question.** Households that got marketing campaigns come back more often. Is that because the campaigns worked, or because the store sent campaigns to people who were already loyal?
+
+**What I expected.** This is the question the whole budget depends on. The raw numbers make campaigns look amazing, but I noticed that the households who got campaigns had spent about 5 times as much before any campaign started, and that made me suspicious. I expected most of the gap to disappear.
+
+I counted a household as targeted if it received at least one campaign that started before October 1, so nothing from the holdout period leaks in. Then I compared return rates overall, and then again inside each tenth of spending, so heavy shoppers only meet other heavy shoppers.
+
+```{r}
+#| label: fig-campaigns
+#| fig-height: 5.4
+#| fig-alt: "Dumbbell chart of return rate for households with and without a campaign inside each of ten spend groups. The gap is large only in the lowest spend groups and flips in several middle ones."
+
+# Return rate inside each spend decile, with and without a campaign.
+decile_data <- campaign_deciles |>
+  mutate(label = paste0("Decile ", spend_decile, "   (", households_none, " none, ",
+                        households_campaign, " campaign)"),
+         label = factor(label, levels = rev(label)))
+decile_long <- decile_data |>
+  select(label, `No campaign` = rate_none, `Got a campaign` = rate_campaign) |>
+  pivot_longer(-label, names_to = "group", values_to = "return_rate")
+
+ggplot() +
+  geom_segment(data = decile_data,
+               aes(x = rate_none, xend = rate_campaign, y = label, yend = label),
+               color = context_gray, linewidth = 1.2) +
+  geom_point(data = decile_long, aes(return_rate, label, color = group), size = 3.2) +
+  scale_color_manual(values = c(`No campaign` = ink_secondary,
+                                `Got a campaign` = series_colors[["terracotta"]]),
+                     name = NULL) +
+  scale_x_continuous(labels = percent, limits = c(0.65, 1.01), breaks = seq(0.7, 1, 0.1)) +
+  labs(
+    title = "Once spending is held about equal, most of the campaign gap disappears",
+    subtitle = paste0("Return rate in each tenth of spending. Overall gap ",
+                      sprintf("%.1f", 100 * curiosity_campaigns$overall_gap),
+                      " points, average gap inside a tenth ",
+                      sprintf("%.1f", 100 * curiosity_campaigns$within_decile_gap), " points"),
+    x = "Share who came back in Oct to Dec", y = NULL,
+    caption = "Group sizes are in the labels. Spend decile 1 is the lowest spenders."
+  ) +
+  theme_journey() +
+  theme(legend.position = "top", panel.grid.major.y = element_blank())
+```
+
+**What happened.** The `r n0(campaign_overall$households[campaign_overall$got_campaign])` households that got a campaign came back `r pct1(campaign_overall$return_rate[campaign_overall$got_campaign])` of the time, against `r pct1(campaign_overall$return_rate[!campaign_overall$got_campaign])` for the `r n0(campaign_overall$households[!campaign_overall$got_campaign])` that did not. That is a gap of `r sprintf("%.1f", 100 * curiosity_campaigns$overall_gap)` points. But the median nine-month spend was `r dollar0(campaign_overall$median_spend[campaign_overall$got_campaign])` for targeted households and `r dollar0(campaign_overall$median_spend[!campaign_overall$got_campaign])` for the rest. Inside each tenth of spending the average gap falls to `r sprintf("%.1f", 100 * curiosity_campaigns$within_decile_gap)` points. In `r sum(campaign_deciles$gap < 0, na.rm = TRUE)` of the `r nrow(campaign_deciles)` deciles the gap flips, and the households without a campaign returned more. At the top, only `r campaign_deciles$households_none[campaign_deciles$spend_decile == 10]` households in the top decile had no campaign, so there is very little to compare against.
+
+**What I took away.** Most of the campaign effect disappears once I compare people who spent about the same. That is why the spec warns against putting the money on the households most likely to return, and why my plan holds back a randomized test cell. This also answers the spec's question about what experiment would show that spending caused extra purchases. Looking back at who got a campaign cannot do it. Only a random holdout can.
+
+## C13. How much of the money would be wasted?
+
+**The question.** If the company used the naive plan and put the money where predicted return is highest, how much of it would go to people who were going to come back anyway?
+
+**What I expected.** The spec says a high predicted return is not the same as a good marketing opportunity. I agreed, but I wanted a dollar amount, and I expected my plan to be far better than the naive one.
+
+I built the naive plan by splitting the $900,000 across segments in proportion to each segment's total predicted chance of returning, and spreading it evenly inside a segment. A sure returner is a household under `r pct0(curiosity_wasted$sure_returner_cutoff)` likely to lapse. The chart in the [budget section](#sec-budget) shows how each plan splits the money. Here I wanted to add the margin each one would save. A household's chance of lapsing times its yearly margin times the save rate is the most a program could recover from it, and spending part of a full program's cost recovers that share.
+
+```{r}
+#| label: tbl-wasted
+
+# The two plans side by side: where the money goes and what it could save.
+wasted_table <- wasted |>
+  transmute(
+    Plan = plan,
+    `To sure returners` = dollar0(round(sure_returner_dollars, -3)),
+    `Share of the $900,000` = pct0(sure_returner_dollars / (total_budget - test_reserve)),
+    `To flagged at risk` = dollar0(round(flagged_dollars, -3)),
+    `Margin saved in a year` = dollar0(round(recovered_margin, -3)),
+    `Saved per dollar spent` = dollar2(recovered_per_dollar)
+  )
+
+show_table(wasted_table, "Where each plan's $900,000 goes and what it could save",
+           align = c("l", rep("r", 5)))
+```
+
+**What happened.** The naive plan sends `r dollar0(round(wasted_of("Naive plan", "sure_returner_dollars"), -3))` of the $900,000 to households that were going to come back anyway. Mine sends `r dollar0(round(wasted_of("My plan", "sure_returner_dollars"), -3))`. That is better, but not by as much as I expected, since both plans spread cheap contacts over very large groups. My plan saves about `r dollar0(round(wasted_of("My plan", "recovered_margin"), -3))` of margin in a year against `r dollar0(round(wasted_of("Naive plan", "recovered_margin"), -3))` for the naive one, which is `r pct0(wasted_of("My plan", "recovered_margin") / wasted_of("Naive plan", "recovered_margin") - 1)` more. Both are small next to the money spent. The `r dollar0(round(budget_results$recovered_margin_one_year, -3))` in the budget section is a ceiling, what a full program for every household would save. These plans only fund part of a program for most households, so they save less.
+
+**What I took away.** Following value at risk is better than following predicted return, but I should not oversell it. Even the dollars I put on flagged households are only worth something if marketing really changes what they do, and C2 shows how easy it is to fool myself on that. This is the reason the test cell is in the plan.
+
+## C16. What if an optimizer picks the budget?
+
+**The question.** What if I skip the judgment and let an optimizer decide the budget?
+
+**What I expected.** I tried this while planning the budget and it worried me in a useful way. I expected an optimizer to land somewhere near my plan, and it did not.
+
+I handed out the $900,000 in chunks of $10,000. Each chunk went to the segment whose expected gain rose the most. Every segment has diminishing returns, reaching about 63% of its ceiling at $8 per customer. The ceiling is the save rate times the value at risk, plus a growth term, and I ran it twice with two growth assumptions that both sound reasonable. In the first, a full program lifts every customer's margin by 3%. In the second, a full program closes 5% of the gap between a household's yearly spend and the heavy loyal median of about `r dollar0(round(curiosity_optimizer$heavy_loyal_target, -2))`.
+
+```{r}
+#| label: fig-optimizer
+#| fig-height: 3.6
+#| fig-alt: "Three stacked horizontal bars showing how the 900 thousand dollars is split by segment. In the flat growth run, heavy loyal gets all of it. In the room to grow run, heavy loyal gets none. My plan splits it five ways."
+
+# The same $900,000 split three ways, in each segment's own color.
+optimizer_data <- optimizer_runs |>
+  mutate(
+    plan = factor(plan, levels = rev(c("My value-at-risk plan", "Optimizer, flat growth",
+                                       "Optimizer, room to grow"))),
+    segment = factor(segment, levels = rev(segment_order))
+  )
+
+ggplot(optimizer_data, aes(share, plan, fill = segment)) +
+  geom_col(width = 0.6, color = page_background, linewidth = 0.6) +
+  geom_text(aes(label = if_else(share >= 0.06, percent(share, accuracy = 1), "")),
+            position = position_stack(vjust = 0.5), family = chart_font, size = 3.4,
+            color = "white") +
+  scale_fill_manual(values = segment_colors, breaks = segment_order, name = NULL) +
+  scale_x_continuous(labels = percent, expand = c(0, 0)) +
+  labs(
+    title = "Two reasonable growth assumptions give opposite answers",
+    subtitle = "Share of the $900,000 each segment gets under three plans",
+    x = NULL, y = NULL
+  ) +
+  theme_journey() +
+  guides(fill = guide_legend(nrow = 2)) +
+  theme(legend.position = "bottom", panel.grid.major.y = element_blank())
+```
+
+**What happened.** With flat growth the optimizer gives heavy loyal `r pct0(optimizer_share("Optimizer, flat growth", "Heavy loyal"))` of the money. With room to grow it gives them `r pct0(optimizer_share("Optimizer, room to grow", "Heavy loyal"))`, and occasional shoppers get `r pct0(optimizer_share("Optimizer, room to grow", "Occasional shoppers"))`, because their gap to the heavy loyal median is huge even though a household that spends `r dollar0(budget_results$budget$median_annual_spend[1])` a year is not realistically becoming one that spends $2,500. My value-at-risk plan gives heavy loyal `r pct0(optimizer_share("My value-at-risk plan", "Heavy loyal"))`.
+
+**What I took away.** An optimizer is only as good as the one number I cannot check. Each run is mathematically optimal and they still flatly disagree, because each one chases whichever assumption is biggest. That is why I went with value at risk, which only depends on things the data actually measured, and a test cell to learn the growth effect for real instead of assuming it. It is also my clearest answer to the spec's question about assumptions.
+
+
+# The 10 questions {#sec-questions}
+
+These are the ten questions the spec ends with, answered short. Each one points back to the section that has the evidence.
+
+**1. What does PC1 represent, and what is the evidence?** PC1 is engagement. Trips, total spend, distinct products, and categories bought all load between `r sprintf("%.2f", loading_of("frequency", "PC1"))` and `r sprintf("%.2f", max(loadings_wide$PC1))` on it, and days since the last trip loads at `r sprintf("%.2f", loading_of("recency", "PC1"))`. PC1 also correlates `r sprintf("%.2f", pc1_spend_correlation)` with the log of total spend, and lapsed households score lower on it than returned ones (`r sprintf("%.2f", lapsed_pc1)` against `r sprintf("%.2f", returned_pc1)`). The evidence is in [the PCA section](#sec-pca).
+
+**2. Why did I choose k = `r chosen_k`?** I wrote down five gates before looking at the results, and k = 3, 4, and 5 were the only values that passed all of them. Of those, k = 3 failed the business test, because its middle cluster hid a growing group and a fading group that need opposite actions. That left k = 4 and k = 5, and k = 4 had the higher silhouette (`r sprintf("%.2f", k_row(4)$avg_silhouette)` against `r sprintf("%.2f", k_row(5)$avg_silhouette)`) and a larger smallest cluster (`r pct1(k_row(4)$smallest_share)` against `r pct1(k_row(5)$smallest_share)`). That silhouette is not high, and the Curiosity section shows why I treat the clusters as a useful way to cut up a smooth range of customers and not as natural kinds of shopper. See [k-means](#sec-kmeans) and [Curiosity](#sec-curiosity).
+
+**3. How are my segments different from the clusters?** A cluster is a group of households that shop alike, and a segment is a group I can name and treat differently. I laid each household's lapse risk on top of the clusters, and cluster 2 split into `r n0(overlay$n_steady[overlay$cluster == 2])` households who are still steady and `r n0(overlay$n_at_risk[overlay$cluster == 2])` who are at risk, so four clusters became `r length(segment_order)` segments. The households in those two parts look the same to k-means and not at all the same to the logistic model. See [segments](#sec-segments).
+
+**4. Which segment is most valuable, and which has the most growth opportunity?** Heavy loyal is the most valuable. It is `r pct0(profile_of("Heavy loyal", "share_of_households"))` of households and `r pct0(spend_by_segment$share_of_spend[spend_by_segment$segment == "Heavy loyal"])` of the spending. The most growth opportunity is in growing mid value (trend `r sprintf("%+.2f", profile_of("Growing mid value", "median_spend_trend"))`), because those households are already on the way up. Fading at risk is where the most is slipping away, which is a different kind of opportunity. See [segments](#sec-segments).
+
+**5. Which customers are most likely to return?** Households that shopped recently, often, and for more money, which in practice means heavy loyal. Their predicted return rate is `r pct1(budget$predicted_return_rate[budget$segment == "Heavy loyal"])` against `r pct1(budget$predicted_return_rate[budget$segment == "Occasional shoppers"])` for occasional shoppers. The chosen model (M1) has a test AUC of `r sprintf("%.2f", pick("M1", "test_auc"))`. Most of that comes from recency, and the model mostly finds households that have already drifted. See [logistic regression](#sec-logistic).
+
+**6. Why might it be a mistake to spend the most on the likeliest returners?** Because they would have come back anyway, so the money buys nothing. A plan that follows predicted return puts `r dollar0(round(split_dollars("Naive", "Sure returners"), -3))` of the `r dollar0(spendable_budget)` on households under `r pct0(budget_results$sure_returner_cutoff)` likely to lapse. My plan still puts `r dollar0(round(split_dollars("My", "Sure returners"), -3))` there, which is better and not as much better as I would like. See [the budget](#sec-budget).
+
+**7. Why is an equal allocation not automatically reasonable?** Equal sounds fair, but it is another arbitrary rule. Splitting the `r dollar0(spendable_budget)` equally by segment would give a fading at-risk customer `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Fading, at risk"])` and a heavy loyal customer `r dollar2(spendable_budget / 5 / segment_money$customers[segment_money$segment == "Heavy loyal"])`, for segments whose expected loss per customer is nowhere near equal. Even an equal split per customer, `r dollar2(equal_per_customer)` each, ignores that fading at-risk households carry `r dollar2(risk_of("Fading, at risk"))` of value at risk and the others about `r dollar0(round(other_risk))`. See [the budget](#sec-budget).
+
+**8. What assumptions am I making?** The ones that matter most are that a contact costs `r dollar2(contact_cost)`, that a household's margin is `r pct0(margin)` of its spending, that outreach saves `r pct0(save_rate)` of the households that would have lapsed, and that the panel stands for a customer base `r n0(scale_factor)` times its size. I also assume that last year's spending is a fair guide to next year's, and that an action reaches the households I picked and nobody else. The sensitivity table moves each one to both ends of its range, and I do not claim any of them is known. See [the budget](#sec-budget).
+
+**9. What additional information would improve the decision?** The biggest gap is how households respond to marketing, because the data has no record of anyone being contacted. I would also want the real margin by category, the actual cost of each action, and what a household spends at other stores, since a household that looks lapsed here may just have moved some of its shopping. A longer history would let me tell a fading household from one that shops seasonally. The data covers `r n0(nrow(customers))` households over one year, and that is not much to build on.
+
+**10. What experiment would show that the spending caused extra purchases?** I would hold back a random `r pct0(holdout_share)` of households in every segment with no campaign, treat the rest, and compare return rates and spending after the quarter. Random is the important part. If I compared flagged households with unflagged ones I would be comparing different kinds of customers. The smallest difference the control group could detect is `r sprintf("%.1f", 100 * test_design$detectable_difference[test_design$segment == "Fading, at risk"])` points in fading at risk and `r sprintf("%.1f", 100 * test_design$detectable_difference[test_design$segment == "Occasional shoppers"])` points in occasional shoppers. The `r dollar0(test_reserve)` test reserve pays for it. See [the test design](#sec-budget).
